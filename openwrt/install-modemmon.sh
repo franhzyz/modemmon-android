@@ -160,6 +160,31 @@ MMEOF
     echo "RNDIS-патч применён ✓"
 fi
 
+
+# --- CGI-восстановление: телеметрия-CGI для ModemMon (uhttpd) ---
+if [ -d /www/cgi-bin ] && [ -x /usr/bin/modem-telemetry.sh ]; then
+    cat > /www/cgi-bin/modem-telemetry <<'CGIEOF'
+#!/bin/sh
+
+printf 'Content-Type: application/json
+'
+printf 'Cache-Control: no-store
+'
+printf 'Access-Control-Allow-Origin: *
+'
+printf '
+'
+
+if [ -x /usr/bin/modem-telemetry.sh ]; then
+    /usr/bin/modem-telemetry.sh
+else
+    printf '{"schema_version":2,"ts":%s,"online":false,"error":"collector_not_installed"}
+' "$(date +%s)"
+fi
+CGIEOF
+    chmod +x /www/cgi-bin/modem-telemetry
+    echo "CGI телеметрии восстановлен ✓"
+fi
 echo ""
 echo "Готово. Дальше: LuCI -> Сервисы -> medvemodem."
 echo "ModemMon (приложение) подключай к этому роутеру по ubus."
