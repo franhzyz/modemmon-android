@@ -96,7 +96,9 @@ data class Device(
     val uptime: Long? = null,
     val dataEnabled: Boolean? = null,
     val simState: String = "",
-    val simSlot: Int? = null
+    val simSlot: Int? = null,
+    /** IMEI в виде ****1234 — только для экрана, в логи и настройки не пишется. */
+    val imeiMasked: String = ""
 )
 
 data class SimInfo(
@@ -296,7 +298,8 @@ data class ModemSnapshot(
                     simState = devObj?.str("sim_state").orEmpty().ifBlank {
                         simSlot?.let { "слот ${it + 1}" }.orEmpty()
                     },
-                    simSlot = simSlot
+                    simSlot = simSlot,
+                    imeiMasked = devObj?.str("imei_masked").orEmpty()
                 ),
                 sim = SimInfo(
                     slot = simSlot,

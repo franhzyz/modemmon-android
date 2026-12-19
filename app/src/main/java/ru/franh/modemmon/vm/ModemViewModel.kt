@@ -20,8 +20,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Base64
 import ru.franh.modemmon.data.Actions
-import ru.franh.modemmon.data.Creds
 import ru.franh.modemmon.data.DemoSource
+import ru.franh.modemmon.data.EngineSource
+import ru.franh.modemmon.data.EngineSpeedTest
 import ru.franh.modemmon.data.MedveModem
 import ru.franh.modemmon.data.ModemApi
 import ru.franh.modemmon.data.ModemSnapshot
@@ -264,9 +265,73 @@ data class UiState(
     val fileEdit: FileEditUiState = FileEditUiState(),
     val wol: WolUiState = WolUiState(),
     val menu: MenuUiState = MenuUiState(),
-    val rememberUser: String? = null,
-    val rememberPass: String? = null
+    /** Права текущего входа в роутер. */
+    val access: Access = Access()
 )
+
+/**
+ * Права текущего входа. Основной вход — `medvemodem-app` (его создаёт карточка LuCI
+ * «Приложение на телефоне»): только модем, без shell и файлов. Режим администратора
+ * (root) включается пользователем явно и даёт всё остальное.
+ */
+data class Access(
+    val user: String = "",
+    /** Вход с полными правами (root): терминал, сеть, файлы, службы. */
+    val admin: Boolean = false,
+    /**
+     * Этому входу rpcd разрешает запускать команды. У root это право даёт группа
+     * modemmon-admin из пакета modem-telemetry; без пакета разделы администратора без данных.
+     */
+    val shell: Boolean = false,
+    /** Вход разрешает AT-консоль (галочка «Разрешить AT-команды» в LuCI либо администратор). */
+    val atAllowed: Boolean = false,
+    /** Вход читает данные модема (группа medvemodem-app либо администратор). */
+    val modemData: Boolean = false,
+    /** Пароль входа сохранён в профиле — шифром Android Keystore. */
+    val savedPassword: Boolean = false,
+    /** Адрес открыт по http://: пароль идёт по сети открытым текстом. */
+    val plainHttp: Boolean = false
+) {
+    val engine: Boolean get() = admin || modemData
+}
+
+/** Версия формата кода LuCI «Приложение на телефоне»; другая не принимается молча. */
+const val APP_CODE_VERSION = 1
+
+/** mmterm приходит только пакетом OpenWrt (modem-telemetry): приложение ничего не кладёт и не удаляет на роутере. */
+const val MMTERM = "/usr/libexec/modemmon/mmterm"
+
+/** Сеанс mmterm на роутере: вывод, pid, текущая папка; команда для запуска — cmd.in. */
+const val MMTERM_DIR = "/tmp/.mmterm"
+
+/**
+ * Запуск команды терминала без mmterm: скрипт уже лежит в /tmp/.mm_cmd (его пишет rpcd,
+ * см. SystemInfo.writeFileB64 — утилиты base64 на роутере может не быть). Команда выполняется
+ * в фоне с выводом в /tmp/.mm_term_out, PID — в /tmp/.mm_pid; вызов печатает __PID=<число>.
+ * Задача стартует внутри под-оболочки: запущенная напрямую, она держит каналы rpcd, и вызов
+ * виснет до таймаута (30 с).
+ */
+internal fun termFallbackRunner(): String =
+    "rm -f /tmp/.mm_term_out /tmp/.mm_pid; " +
+        "( /bin/sh /tmp/.mm_cmd > /tmp/.mm_term_out 2>&1 < /dev/null & echo \$! > /tmp/.mm_pid ) ; " +
+        "echo __PID=\$(cat /tmp/.mm_pid 2>/dev/null)"
+
+/** Права входа из ответа login: администратор (полный доступ), AT-консоль и данные модема. */
+fun accessOf(user: String, acls: JSONObject?): Access {
+    val admin = Ubus.grantsAll(acls) || (acls == null && user == "root")
+    val groups = acls?.optJSONObject("access-group")
+    val methods = acls?.optJSONObject("ubus")?.optJSONArray("medvemodem")
+        ?.let { a -> (0 until a.length()).map { a.optString(it) } }
+        .orEmpty()
+    return Access(
+        user = user,
+        admin = admin,
+        // старый rpcd не возвращает acls — считаем, что root там может всё
+        shell = if (acls == null) user == "root" else Ubus.allowsExec(acls, "/bin/sh"),
+        atAllowed = admin || groups?.has(Ubus.GROUP_AT) == true || "at_command" in methods,
+        modemData = admin || groups?.has(Ubus.GROUP_APP) == true || "device" in methods
+    )
+}
 
 /** Частые команды для чипов терминала. */
 val TERM_PRESETS = listOf(
@@ -289,10 +354,10 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = Prefs(app)
 
     init {
+        ru.franh.modemmon.data.RouterNet.init(app)
         ru.franh.modemmon.util.L10n.lang = prefs.load().lang
     }
     private val profilesRepo = Profiles(app)
-    private val creds = Creds(app)
 
     // Хранилища фич, которые грузятся в init — объявлены до init-блока.
     private val wolPrefs = app.getSharedPreferences("modemmon_wol", Context.MODE_PRIVATE)
@@ -309,19 +374,40 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
     /** Токен ubus: только в памяти процесса, на диск не пишется. */
     private var ubusToken: String? = null
 
+    /** Логин и пароль текущего входа: только в памяти процесса (для тихого повторного входа). */
+    private var currentUser: String? = null
+    private var currentPass: String? = null
+
+    /** В этой сессии уже был успешный вызов: отказ значит «сессия умерла», а не «нет прав». */
+    private var sessionGood = false
+
+    /** Методы, в которых этому входу отказано: повторного входа из-за них не делаем. */
+    private val deniedCalls = mutableSetOf<String>()
+    private var reloginBusy = false
+    private var pollTick = 0
+    private var speedKey: String? = null
+
     private val buffers = mutableMapOf<Metric, ArrayDeque<Float>>()
     private val maxPoints = 120
     private var job: Job? = null
 
     init {
         startPolling()
-        startUbusKeepalive()
         loadWol()
         loadMenu()
-        // Если пароль сохранён — входим в ubus сразу, без ручного ввода.
-        creds.saved()?.let { (user, pass) ->
-            _state.value = _state.value.copy(rememberUser = user, rememberPass = pass)
-            ubusLogin(user, pass, remember = true, silent = true)
+        // Прежние версии держали пароль открытым текстом в настройках: переносим в Keystore.
+        val start = _state.value.settings
+        profilesRepo.migrateLegacy(start.baseUrl)?.let {
+            _state.value = _state.value.copy(
+                profiles = profilesRepo.list(),
+                activeProfileId = profilesRepo.activeId()
+            )
+        }
+        // Пароль профиля сохранён (шифром Keystore) — входим сразу, без ручного ввода.
+        activeProfile(start.baseUrl)?.takeIf { it.hasPassword }?.let { p ->
+            p.password()?.let { pass ->
+                login(start.baseUrl, p.user, pass, remember = false, silent = true)
+            }
         }
     }
 
@@ -337,10 +423,38 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun poll(settings: Settings) {
-        val snap = withContext(Dispatchers.IO) {
-            if (settings.demo) DemoSource.next() else ModemApi.fetch(settings.fullUrl)
-        }
+        val snap = withContext(Dispatchers.IO) { fetch(settings) }
         push(snap)
+    }
+
+    /**
+     * Снимок модема — из движка MedveModem по входу приложения (device / cells /
+     * signal_history): без CGI и без root. Без входа остаётся закрытый токеном CGI;
+     * анонимно данные модема с роутера не читаются.
+     */
+    private fun fetch(settings: Settings): ModemSnapshot {
+        if (settings.demo) return DemoSource.next()
+        val base = settings.baseUrl
+        val token = ubusToken
+        val id = _state.value.modem.selectedId
+        if (token != null) {
+            if (id == null) return ModemSnapshot.offline(needModemText())
+            pollTick++
+            var r = EngineSource.snapshot(
+                base, token, id,
+                withCells = true,
+                withHistory = pollTick % 10 == 0
+            )
+            if (r.denied && sessionGood && reloginSync()) {
+                r = EngineSource.snapshot(
+                    base, ubusToken ?: token, id, withCells = true, withHistory = true
+                )
+            }
+            return r.snap
+        }
+        val tok = activeProfile(base)?.token()
+        return if (tok != null) ModemApi.fetch(settings.fullUrl, token = tok)
+        else ModemSnapshot.offline(needLoginText())
     }
 
     private fun push(snap: ModemSnapshot) {
@@ -418,7 +532,6 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
             new.baseUrl != old.baseUrl ||
             new.path != old.path
         prefs.save(new)
-        ru.franh.modemmon.data.RouterNet.setWifiOnly(new.wifiOnly)
         ru.franh.modemmon.util.L10n.lang = new.lang
         _state.value = _state.value.copy(settings = new)
         if (restart) {
@@ -443,7 +556,9 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
     fun test(url: String) {
         viewModelScope.launch {
             _state.value = _state.value.copy(testResult = L10n.s("Проверяю…", "Checking…"))
-            val snap = withContext(Dispatchers.IO) { ModemApi.fetch(url) }
+            val snap = withContext(Dispatchers.IO) {
+                ModemApi.fetch(url, token = activeProfile(_state.value.settings.baseUrl)?.token())
+            }
             val msg = if (snap.online) {
                 "OK · ${snap.rat.ifBlank { "?" }} · ${snap.operator.ifBlank { "?" }}" +
                     if (snap.nr.sinr != null) " · NR SINR ${snap.nr.sinr}" else ""
@@ -473,122 +588,367 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    private fun needLoginText() = L10n.s(
+        "Нет входа в роутер. Откройте в LuCI: MedveModem → Настройки → Уведомления → «Приложение на телефоне» → «Включить доступ» и перенесите код в приложение.",
+        "Not logged in to the router. In LuCI open MedveModem → Settings → Notifications → “Phone app” → enable access and bring the code into the app."
+    )
+
+    private fun needLoginShort() =
+        L10n.s("Нет входа в роутер — войдите в разделе «Подключение»", "Not logged in to the router — sign in under “Connection”")
+
+    private fun needModemText() =
+        L10n.s("Модемы не найдены: MedveModem не запущен либо модем не воткнут", "No modems found: MedveModem is not running or the modem is not plugged in")
+
+    /** Профиль активного роутера: по id, иначе по адресу. */
+    fun activeProfile(baseUrl: String): RouterProfile? {
+        val list = profilesRepo.list()
+        profilesRepo.activeId()?.let { id -> list.firstOrNull { it.id == id } }?.let { return it }
+        return list.firstOrNull { sameBase(it.baseUrl, baseUrl) }
+    }
+
+    private fun sameBase(a: String, b: String): Boolean =
+        a.trim().trimEnd('/').equals(b.trim().trimEnd('/'), ignoreCase = true)
+
+    private fun isPlainHttp(base: String): Boolean = !base.trim().startsWith("https://", ignoreCase = true)
+
     /** Делает профиль активным: адрес подставляется в настройки, опрос перезапускается. */
     fun selectProfile(id: String) {
         val profile = profilesRepo.list().firstOrNull { it.id == id } ?: return
         profilesRepo.setActive(id)
         _state.value = _state.value.copy(activeProfileId = id)
         updateSettings(_state.value.settings.copy(baseUrl = profile.baseUrl))
+        logoutInternal()
+        profile.password()?.let { pass ->
+            login(profile.baseUrl, profile.user, pass, remember = false, silent = true)
+        }
     }
 
-    // ---------- Канал управления (ubus) ----------
+    // ---------- Вход в роутер (rpcd) ----------
 
     /**
-     * Логин в rpcd.
-     * [remember] — сохранить пароль в приватных prefs (только по согласию).
-     * [silent] — не показывать «Подключаюсь…» при автовходе на старте.
+     * Код из LuCI («Приложение на телефоне») — одна строка JSON:
+     * {"medvemodem":1,"url":"http://192.168.1.1","user":"medvemodem-app","password":"…"}.
+     * Возвращают (адрес, логин, пароль) либо текст отказа.
      */
-    fun ubusLogin(user: String, password: String, remember: Boolean = false, silent: Boolean = false) {
-        val base = _state.value.settings.baseUrl
-        if (remember) creds.save(user, password) else creds.clear()
+    fun parseAppCode(raw: String): Triple<String, String, String>? {
+        val text = raw.trim()
+        if (text.isEmpty()) return null
+        val o = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            return null
+        }
+        val ver = o.opt("medvemodem")
+        if (ver !is Number) return null
+        if (ver.toInt() != APP_CODE_VERSION) {
+            lastCodeError = L10n.s(
+                "Код создан другой версией MedveModem (формат ${ver.toInt()}, ожидался $APP_CODE_VERSION). Обновите приложение или MedveModem на роутере.",
+                "The code was made by another MedveModem version (format ${ver.toInt()}, expected $APP_CODE_VERSION). Update the app or MedveModem on the router."
+            )
+            return null
+        }
+        val url = (o.opt("url") as? String)?.trim().orEmpty()
+        val user = (o.opt("user") as? String)?.trim().orEmpty()
+        val pass = (o.opt("password") as? String) ?: ""
+        if (url.isEmpty() || user.isEmpty() || pass.isEmpty()) {
+            lastCodeError = L10n.s(
+                "В коде не хватает адреса, логина или пароля — перенесите код из LuCI целиком.",
+                "The code lacks the address, login or password — copy the whole code from LuCI."
+            )
+            return null
+        }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            lastCodeError = L10n.s("Адрес в коде должен начинаться с http:// или https://", "The address in the code must start with http:// or https://")
+            return null
+        }
+        lastCodeError = null
+        return Triple(url.trimEnd('/'), user, pass)
+    }
+
+    /** Почему последний код не принят; null — код в порядке. */
+    var lastCodeError: String? = null
+        private set
+
+    /**
+     * Вход в rpcd.
+     * [admin] — пользователь подтвердил режим администратора (полные права роутера).
+     * [remember] — хранить пароль в профиле роутера шифром Android Keystore.
+     * Сам пароль в состоянии интерфейса не лежит — только в памяти процесса.
+     */
+    fun login(
+        baseUrl: String,
+        user: String,
+        password: String,
+        remember: Boolean,
+        silent: Boolean = false,
+        admin: Boolean = false
+    ) {
+        val base = baseUrl.trim().trimEnd('/')
         viewModelScope.launch {
             if (!silent) {
                 _state.value = _state.value.copy(ubus = UbusState(busy = true, message = L10n.s("Подключаюсь…", "Connecting…")))
             }
             val reply = withContext(Dispatchers.IO) { Ubus.login(base, user, password) }
             val token = reply.data?.optString("token").orEmpty()
-            ubusToken = token.ifBlank { null }
-            _state.value = _state.value.copy(
-                ubus = UbusState(
-                    busy = false,
-                    ok = reply.ok,
-                    connected = ubusToken != null,
-                    message = reply.error ?: L10n.s("Подключено", "Connected")
-                ),
-                rememberUser = if (remember) user else null,
-                rememberPass = if (remember) password else null
-            )
-            if (ubusToken != null) loadDevices()
-        }
-    }
-
-    /** Тихое обновление токена раз в минуту, пока есть сохранённые реквизиты:
-     *  если rpcd на роутере перезапустили, сессия восстановится максимум за минуту. */
-    private fun startUbusKeepalive() {
-        viewModelScope.launch {
-            while (isActive) {
-                delay(60_000L)
-                val (user, pass) = creds.saved() ?: continue
-                val base = _state.value.settings.baseUrl
-                val reply = withContext(Dispatchers.IO) { Ubus.login(base, user, pass) }
-                val token = reply.data?.optString("token").orEmpty()
-                if (token.isNotBlank()) {
-                    ubusToken = token
-                    if (!_state.value.ubus.connected) {
-                        _state.value = _state.value.copy(
-                            ubus = _state.value.ubus.copy(connected = true, message = L10n.s("Подключено", "Connected"))
-                        )
-                    }
-                }
+            if (!reply.ok || token.isBlank()) {
+                ubusToken = null
+                currentPass = null
+                currentUser = null
+                sessionGood = false
+                _state.value = _state.value.copy(
+                    ubus = UbusState(
+                        busy = false, ok = false, connected = false,
+                        message = reply.error ?: L10n.s("rpcd не вернул токен сессии", "rpcd returned no session")
+                    ),
+                    access = Access(user = user, plainHttp = isPlainHttp(base))
+                )
+                return@launch
             }
+            if (remember) rememberPassword(base, user, password, admin)
+            openSession(token, base, user, password, reply.data?.optJSONObject("acls"))
         }
     }
 
-    fun ubusLogout() {
-        ubusToken = null
-        creds.clear()
+    private fun openSession(token: String, base: String, user: String, password: String, acls: JSONObject?) {
+        ubusToken = token
+        currentUser = user
+        currentPass = password
+        sessionGood = false
+        deniedCalls.clear()
+        EngineSource.reset()
+        termScriptMode = null
+        val access = accessOf(user, acls).copy(
+            savedPassword = activeProfile(base)?.hasPassword == true,
+            plainHttp = isPlainHttp(base)
+        )
         _state.value = _state.value.copy(
-            ubus = UbusState(),
-            rememberUser = null,
-            rememberPass = null,
-            modem = ModemUiState()
+            ubus = UbusState(
+                busy = false, ok = true, connected = true,
+                message = L10n.s("Подключено", "Connected") + " · " +
+                    if (access.admin) L10n.s("администратор", "administrator")
+                    else L10n.s("только модем", "modem only")
+            ),
+            access = access,
+            sms = SmsUiState()
+        )
+        if (access.modemData) loadDevices() else clearModem(EngineSource.NO_MODEM_ACCESS)
+        // Файлы прежних версий (ACL modemmon, /usr/bin/mmterm) приложение больше не трогает:
+        // их убирает скрипт установки пакета modem-telemetry — штатно, вместе с заменой.
+    }
+
+    private fun rememberPassword(base: String, user: String, password: String, admin: Boolean) {
+        val existing = profilesRepo.list().firstOrNull { sameBase(it.baseUrl, base) }
+        val p = (existing ?: RouterProfile(
+            id = java.util.UUID.randomUUID().toString(),
+            name = base.removePrefix("https://").removePrefix("http://"),
+            baseUrl = base
+        ))
+            .copy(user = user, admin = admin || existing?.isAdmin == true)
+            .withPassword(password)
+        profilesRepo.upsert(p)
+        if (profilesRepo.activeId() == null) profilesRepo.setActive(p.id)
+        _state.value = _state.value.copy(
+            profiles = profilesRepo.list(),
+            activeProfileId = profilesRepo.activeId(),
+            access = _state.value.access.copy(savedPassword = true)
         )
     }
 
-    /** Вызов ubus с текущим токеном; используется будущими экранами управления. */
+    /** Пароль больше не хранить: шифр удаляется из профиля, текущая сессия живёт дальше. */
+    fun forgetPassword() {
+        val base = _state.value.settings.baseUrl
+        val p = activeProfile(base) ?: return
+        if (!p.hasPassword) return
+        profilesRepo.upsert(p.withPassword(null))
+        _state.value = _state.value.copy(
+            profiles = profilesRepo.list(),
+            access = _state.value.access.copy(savedPassword = false)
+        )
+    }
+
+    fun ubusLogout() {
+        val token = ubusToken
+        val base = _state.value.settings.baseUrl
+        viewModelScope.launch {
+            if (token != null) withContext(Dispatchers.IO) {
+                // закрываем сессию и на роутере, а не только у себя
+                runCatching {
+                    Ubus.call(base, token, "session", "destroy", JSONObject().put("ubus_rpc_session", token))
+                }
+            }
+            logoutInternal()
+        }
+    }
+
+    private fun logoutInternal() {
+        setAimActive(false)
+        ubusToken = null
+        currentUser = null
+        currentPass = null
+        sessionGood = false
+        speedKey = null
+        deniedCalls.clear()
+        EngineSource.reset()
+        termScriptMode = null
+        _state.value = _state.value.copy(
+            ubus = UbusState(),
+            access = Access(plainHttp = isPlainHttp(_state.value.settings.baseUrl)),
+            modem = ModemUiState(),
+            sms = SmsUiState()
+        )
+    }
+
+    /**
+     * Вызов ubus с текущим токеном; используется экранами управления.
+     * Сессия могла умереть (rpcd перезапускали, простой дольше 300 с) — тогда тихо
+     * входим заново и повторяем один раз. «Нет прав» rpcd отвечает так же, поэтому
+     * после одного повтора метод запоминается как недоступный этому входу.
+     */
     fun ubusCall(
         obj: String,
         method: String,
         args: org.json.JSONObject? = null,
         onResult: (Ubus.Reply) -> Unit
     ) {
-        val token = ubusToken
-        if (token == null) {
-            onResult(Ubus.Reply(null, L10n.s("Нет сессии — войдите в ubus", "No session — log in to ubus")))
+        if (ubusToken == null) {
+            onResult(Ubus.Reply(null, needLoginShort(), 6, denied = true))
             return
         }
         val base = _state.value.settings.baseUrl
         viewModelScope.launch {
-            var reply = withContext(Dispatchers.IO) { Ubus.call(base, token, obj, method, args) }
-            // Сессия могла умереть (например, rpcd перезапускали на роутере) —
-            // тихо перелогиниваемся сохранёнными реквизитами и повторяем один раз.
-            if (!reply.ok && isAuthError(reply.error)) {
-                val saved = creds.saved()
-                if (saved != null) {
-                    val (user, pass) = saved
-                    val login = withContext(Dispatchers.IO) { Ubus.login(base, user, pass) }
-                    val newToken = login.data?.optString("token").orEmpty()
-                    if (newToken.isNotBlank()) {
-                        ubusToken = newToken
-                        _state.value = _state.value.copy(
-                            ubus = _state.value.ubus.copy(connected = true, message = L10n.s("Подключено", "Connected"))
-                        )
-                        reply = withContext(Dispatchers.IO) {
-                            Ubus.call(base, newToken, obj, method, args)
-                        }
-                    }
+            var reply = callOnce(base, obj, method, args)
+            val key = "$obj.$method"
+            if (reply.denied) {
+                var retried = false
+                if (sessionGood && key !in deniedCalls) {
+                    retried = withContext(Dispatchers.IO) { reloginSync() }
+                    if (retried) reply = callOnce(base, obj, method, args)
                 }
+                if (!reply.ok) deniedCalls += key
             }
             onResult(reply)
         }
     }
 
-    /** Ошибка сессии/доступа: повод для тихого перелогина и повтора. */
-    private fun isAuthError(error: String?): Boolean {
-        val e = error ?: return false
-        return e.contains(L10n.s("Доступ запрещён", "Access denied"), true) ||
-            e.contains("Access denied", true) ||
-            e.contains("Permission denied", true)
+    private suspend fun callOnce(base: String, obj: String, method: String, args: org.json.JSONObject?): Ubus.Reply {
+        val token = ubusToken
+            ?: return Ubus.Reply(null, needLoginShort(), 6, denied = true)
+        val r = withContext(Dispatchers.IO) { Ubus.call(base, token, obj, method, args) }
+        if (r.ok) sessionGood = true
+        return r
+    }
+
+    /** Повторный вход реквизитами из памяти. Вызывать из фонового потока. */
+    private fun reloginSync(): Boolean {
+        val pass = currentPass ?: return false
+        val user = currentUser ?: return false
+        if (reloginBusy) return false
+        reloginBusy = true
+        sessionGood = false
+        try {
+            val reply = Ubus.login(_state.value.settings.baseUrl, user, pass)
+            val token = reply.data?.optString("token").orEmpty()
+            if (!reply.ok || token.isBlank()) return false
+            ubusToken = token
+            return true
+        } finally {
+            reloginBusy = false
+        }
+    }
+
+    private fun clearModem(error: String?) {
+        _state.value = _state.value.copy(
+            modem = ModemUiState(devices = emptyList(), selectedId = null, error = error)
+        )
+    }
+
+    // ---------- Каналы: что держит маршрут по умолчанию ----------
+
+    /** Один канал интернета: модем движка (deviceId) или кабельный интерфейс (iface). */
+    data class Channel(
+        val metric: Int,
+        val dev: String,
+        val title: String,
+        val carrying: Boolean,
+        val deviceId: String? = null,
+        val iface: String? = null
+    )
+
+    /** Каналы из движка (medvemodem uplink): модемы и кабельные, с ролью и метрикой. */
+    fun loadChannels(onDone: (List<Channel>, String?) -> Unit) {
+        ubusCall("medvemodem", "uplink", org.json.JSONObject()) { reply ->
+            if (!reply.ok) return@ubusCall onDone(emptyList(), reply.error)
+            val d = reply.data ?: return@ubusCall onDone(emptyList(), L10n.s("Пустой ответ", "Empty answer"))
+            val out = mutableListOf<Channel>()
+            val paths = d.optJSONArray("paths") ?: JSONArray()
+            for (i in 0 until paths.length()) {
+                val p = paths.optJSONObject(i) ?: continue
+                val dev = p.optString("device")
+                if (dev.isBlank()) continue
+                val id = p.optString("device_id").ifBlank { null }
+                val devModem = _state.value.modem.devices.firstOrNull { it.id == id }
+                out += Channel(
+                    metric = p.optInt("metric", 0),
+                    dev = dev,
+                    title = devModem?.title?.takeIf { it.isNotBlank() } ?: ru.franh.modemmon.ui.devLabel(dev),
+                    carrying = p.optString("role") == "carrying",
+                    deviceId = id
+                )
+            }
+            val wired = d.optJSONArray("wired") ?: JSONArray()
+            for (i in 0 until wired.length()) {
+                val w = wired.optJSONObject(i) ?: continue
+                val dev = w.optString("device").ifBlank { w.optString("interface") }
+                if (dev.isBlank()) continue
+                out += Channel(
+                    metric = w.optInt("metric", 0),
+                    dev = dev,
+                    title = ru.franh.modemmon.ui.devLabel(dev),
+                    carrying = w.optString("role") == "carrying",
+                    iface = w.optString("interface").ifBlank { null }
+                )
+            }
+            onDone(out.sortedBy { it.metric }, null)
+        }
+    }
+
+    /**
+     * Сделать канал основным: сначала поднимаем целевой (трафику сразу есть куда уходить),
+     * затем отключаем каналы с более высоким приоритетом — только их интерфейсы.
+     * Модемы — через движок (connect), кабельные — network.interface down (администратор).
+     */
+    fun switchChannel(target: Channel, all: List<Channel>, onDone: (String?) -> Unit) {
+        viewModelScope.launch {
+            val err = withContext(Dispatchers.IO) { switchChannelIo(target, all) }
+            onDone(err)
+        }
+    }
+
+    private fun switchChannelIo(target: Channel, all: List<Channel>): String? {
+        val token = ubusToken ?: return needLoginShort()
+        val base = _state.value.settings.baseUrl
+        if (!target.carrying) {
+            target.deviceId?.let { id ->
+                MedveModem.connect(base, token, id, true)?.let { return it }
+            }
+        }
+        for (ch in all) {
+            if (ch.dev == target.dev || ch.metric >= target.metric) continue
+            if (ch.deviceId != null) {
+                MedveModem.connect(base, token, ch.deviceId, false)?.let { return it }
+            } else {
+                if (!_state.value.access.admin) {
+                    return L10n.s(
+                        "Канал «${ch.title}» выше по приоритету: отключить его можно только в режиме администратора",
+                        "Channel “${ch.title}” has a higher priority: it can be taken down in administrator mode only"
+                    )
+                }
+                val iface = ch.iface ?: continue
+                val r = Ubus.call(base, token, "network.interface.$iface", "down", org.json.JSONObject(), 30_000)
+                if (!r.ok) return r.error
+            }
+        }
+        return null
     }
 
     // ---------- Экран «Модем» ----------
@@ -1286,7 +1646,7 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
     private var termStreamSeen = 0
     private var termStreamMisses = 0
     private var termStartLines = 0
-    /** null = ещё не проверяли; true = на роутере есть /usr/bin/mmterm. */
+    /** null = ещё не проверяли; true = на роутере есть mmterm из пакета. */
     private var termScriptMode: Boolean? = null
     /** Незавершённая строка вывода (полл может отрезать строку посередине). */
     private var termStreamTail: String? = null
@@ -1396,22 +1756,33 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
             val start: SystemInfo.ExecResult
             val pid: Int
             if (useScript) {
-                // Основной путь: наш скрипт /usr/bin/mmterm ведёт сессию на роутере
+                // Основной путь: mmterm из пакета modem-telemetry ведёт сессию на роутере.
+                // Команда передаётся файлом (rpcd сам декодирует base64 — утилиты base64
+                // на роутере может не быть), папку сеанса создаёт check в ensureTermBackend
                 val b64 = Base64.getEncoder().encodeToString(cmd.toByteArray(Charsets.UTF_8))
-                start = withContext(Dispatchers.IO) {
-                    SystemInfo.execFull(base, token, "/usr/bin/mmterm", listOf("start", b64), 15_000)
+                val writeErr = withContext(Dispatchers.IO) {
+                    SystemInfo.writeFileB64(base, token, "$MMTERM_DIR/cmd.in", b64)
+                }
+                start = if (writeErr != null) {
+                    SystemInfo.ExecResult(null, null, null, writeErr)
+                } else withContext(Dispatchers.IO) {
+                    SystemInfo.execFull(base, token, MMTERM, listOf("start", "$MMTERM_DIR/cmd.in"), 15_000)
                 }
                 pid = start.stdout?.lineSequence()
                     ?.firstOrNull { it.startsWith("started ") }
                     ?.removePrefix("started ")?.trim()?.toIntOrNull() ?: 0
             } else {
-                // Fallback без скрипта: команда в base64, фон, маркер __PID
+                // Fallback без скрипта: команда уезжает на роутер в base64 (rpcd сам декодирует
+                // в /tmp/.mm_cmd), запускается в фоне, вывод пишется в /tmp/.mm_term_out
                 val script = cmd + "\necho __DONE=\$?\n"
                 val b64 = Base64.getEncoder().encodeToString(script.toByteArray(Charsets.UTF_8))
-                val runner = "echo $b64 | base64 -d > /tmp/.mm_cmd; " +
-                    "/bin/sh /tmp/.mm_cmd > /tmp/.mm_term_out 2>&1 & echo __PID=\$!"
-                start = withContext(Dispatchers.IO) {
-                    SystemInfo.execFull(base, token, "/bin/sh", listOf("-c", runner), 15_000)
+                val writeErr = withContext(Dispatchers.IO) {
+                    SystemInfo.writeFileB64(base, token, "/tmp/.mm_cmd", b64)
+                }
+                start = if (writeErr != null) {
+                    SystemInfo.ExecResult(null, null, null, writeErr)
+                } else withContext(Dispatchers.IO) {
+                    SystemInfo.execFull(base, token, "/bin/sh", listOf("-c", termFallbackRunner()), 15_000)
                 }
                 pid = start.stdout?.lineSequence()
                     ?.firstOrNull { it.startsWith("__PID=") }
@@ -1438,49 +1809,26 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Скрипт mmterm зашит в APK (assets/mmterm.sh) — приложение ставит его на роутер само. */
-    private val termScriptB64: String by lazy {
-        val text = getApplication<Application>().assets.open("mmterm.sh")
-            .bufferedReader().use { it.readText() }
-        Base64.getEncoder().encodeToString(text.toByteArray(Charsets.UTF_8))
-    }
-
     /**
-     * Скриптовый бэкенд терминала: на роутере должен быть /usr/bin/mmterm версии v1.
-     * Если его нет или версия другая — приложение ставит свою копию само:
-     * exec /bin/sh разрешён ACL, содержимое скрипта уходит в base64.
-     * Не получилось — работаем в упрощённом режиме без скрипта.
+     * Скриптовый бэкенд терминала — mmterm v2 из пакета OpenWrt (modem-telemetry).
+     * Приложение больше не кладёт файлы на роутер само: нет пакета — работаем
+     * в упрощённом режиме (команда уходит файлом через /bin/sh, без памяти cd).
      */
     private suspend fun ensureTermBackend(base: String, token: String): Boolean {
         termScriptMode?.let { return it }
         val chk = withContext(Dispatchers.IO) {
-            SystemInfo.execFull(base, token, "/usr/bin/mmterm", listOf("check"), 6_000)
+            SystemInfo.execFull(base, token, MMTERM, listOf("check"), 6_000)
         }
-        if (chk.ok && chk.stdout?.contains("ok v1") == true) {
-            termScriptMode = true
-            return true
-        }
-        // Самоустановка: скрипт из assets → /usr/bin/mmterm + chmod 755
-        val install = withContext(Dispatchers.IO) {
-            SystemInfo.execFull(
-                base, token, "/bin/sh",
-                listOf(
-                    "-c",
-                    "echo $termScriptB64 | base64 -d > /usr/bin/mmterm && chmod 755 /usr/bin/mmterm"
-                ),
-                20_000
-            )
-        }
-        val chk2 = withContext(Dispatchers.IO) {
-            SystemInfo.execFull(base, token, "/usr/bin/mmterm", listOf("check"), 6_000)
-        }
-        val ok = install.ok && chk2.ok && chk2.stdout?.contains("ok v1") == true
+        val ok = chk.ok && chk.stdout?.contains("ok v2") == true
         termScriptMode = ok
         if (!ok) {
             pushLines(
                 listOf(
                     TermLine(
-                        "mmterm поставить не удалось — терминал в упрощённом режиме (без памяти cd)",
+                        L10n.s(
+                            "mmterm не установлен — терминал в упрощённом режиме (без памяти cd). Пакет modem-telemetry для OpenWrt ставит его штатно.",
+                            "mmterm is not installed — the terminal runs in a simple mode (no cd memory). The modem-telemetry package for OpenWrt installs it properly."
+                        ),
                         isMeta = true
                     )
                 )
@@ -1494,7 +1842,7 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         while (coroutineContext.isActive) {
             delay(1200)
             val r = withContext(Dispatchers.IO) {
-                SystemInfo.execFull(base, token, "/usr/bin/mmterm", listOf("poll"), 8_000)
+                SystemInfo.execFull(base, token, MMTERM, listOf("poll"), 8_000)
             }
             if (!r.ok || r.stdout == null) {
                 termStreamMisses++
@@ -1556,6 +1904,13 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
             }
             if (text.contains("__DONE=")) {
                 val code = Regex("__DONE=(\\d+)").find(text)?.groupValues?.get(1)?.toIntOrNull()
+                // временные файлы этой команды не остаются на роутере
+                withContext(Dispatchers.IO) {
+                    SystemInfo.execFull(
+                        base, token, "/bin/sh",
+                        listOf("-c", "rm -f /tmp/.mm_term_out /tmp/.mm_cmd /tmp/.mm_pid; true"), 8_000
+                    )
+                }
                 finishTerm(newCwd, code)
                 return
             }
@@ -1596,7 +1951,7 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             if (useScript) {
                 withContext(Dispatchers.IO) {
-                    SystemInfo.execFull(base, token, "/usr/bin/mmterm", listOf("stop"), 10_000)
+                    SystemInfo.execFull(base, token, MMTERM, listOf("stop"), 10_000)
                 }
             } else if (pid > 0) {
                 withContext(Dispatchers.IO) {
@@ -1608,7 +1963,7 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
                                 "pp=\$(awk '{print \$4}' \$d/stat 2>/dev/null); " +
                                 "[ \"\$pp\" = \"$pid\" ] && kill \${d#/proc/} 2>/dev/null; done; " +
                                 "kill $pid 2>/dev/null; " +
-                                "rm -f /tmp/.mm_term_out /tmp/.mm_cmd; true"
+                                "rm -f /tmp/.mm_term_out /tmp/.mm_cmd /tmp/.mm_pid; true"
                         ),
                         10_000
                     )
@@ -1882,64 +2237,17 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 )
             } else {
-                val denied = writeErr.contains("Access denied", true) ||
-                    writeErr.contains("Доступ запрещ", true) ||
-                    writeErr.contains("Permission denied", true)
-                _state.value = _state.value.copy(
-                    fileEdit = _state.value.fileEdit.copy(
-                        saving = false, error = "Ошибка записи: $writeErr", aclDenied = denied
-                    )
-                )
-            }
-        }
-    }
-
-    /** ACL зашит в APK — приложение чинит его само, если запись в конфиги запрещена. */
-    private val aclB64: String by lazy {
-        val text = getApplication<Application>().assets.open("acl-modemmon.json")
-            .bufferedReader().use { it.readText() }
-        Base64.getEncoder().encodeToString(text.toByteArray(Charsets.UTF_8))
-    }
-
-    /**
-     * Самолечение ACL: пишем наш modemmon.json в /usr/share/rpcd/acl.d/ и перезапускаем rpcd.
-     * Сессия ubus при этом умирает — перелогиниваемся сохранёнными кредами.
-     */
-    fun fixFileAcl() {
-        val token = ubusToken ?: return
-        val base = _state.value.settings.baseUrl
-        viewModelScope.launch {
-            _state.value = _state.value.copy(
-                fileEdit = _state.value.fileEdit.copy(saving = true, error = null)
-            )
-            val r = withContext(Dispatchers.IO) {
-                SystemInfo.execFull(
-                    base, token, "/bin/sh",
-                    listOf(
-                        "-c",
-                        "echo $aclB64 | base64 -d > /usr/share/rpcd/acl.d/modemmon.json && " +
-                            "/etc/init.d/rpcd restart 2>/dev/null; sleep 1; echo done"
-                    ),
-                    25_000
-                )
-            }
-            if (r.ok) {
-                val user = _state.value.rememberUser
-                val pass = _state.value.rememberPass
-                if (user != null && pass != null) {
-                    ubusLogin(user, pass, remember = true, silent = true)
-                }
-                _state.value = _state.value.copy(
-                    fileEdit = _state.value.fileEdit.copy(
-                        saving = false, aclDenied = false,
-                        message = "ACL обновлён, rpcd перезапущен — попробуй сохранить снова"
-                    )
-                )
-            } else {
+                val denied = isNoRights(writeErr)
                 _state.value = _state.value.copy(
                     fileEdit = _state.value.fileEdit.copy(
                         saving = false,
-                        error = "Не удалось обновить ACL: ${r.error ?: L10n.s("нет ответа", "no response")}"
+                        error = if (denied) {
+                            L10n.s(
+                                "Нет прав на запись у этого входа: файлы роутера доступны только в режиме администратора.",
+                                "This login has no write access: router files are available in administrator mode only."
+                            )
+                        } else "Ошибка записи: $writeErr",
+                        aclDenied = denied
                     )
                 )
             }
@@ -1975,22 +2283,26 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         if (lines.isNotEmpty()) pushLines(lines.map { TermLine(it) })
     }
 
+    /** Ответ rpcd «нет прав» (входу не разрешено такое действие). */
+    private fun isNoRights(e: String?): Boolean {
+        val t = e ?: return false
+        return t.contains("Нет прав", true) || t.contains("Доступ запрещ", true) ||
+            t.contains("Access denied", true) || t.contains("Permission denied", true)
+    }
+
     private fun hintAcl(err: String?) {
-        val e = err ?: return
-        val denied = e.contains("Access denied", true) ||
-            e.contains("Доступ запрещ", true) ||
-            e.contains("Permission denied", true)
-        if (denied) {
-            pushLines(
-                listOf(
-                    TermLine(
-                        "Подсказка: rpcd не даёт exec. В /usr/share/rpcd/acl.d/ у секции access " +
-                            "нужен \"file\": { \"exec\": ... } и путь команды в \"write\".",
-                        isMeta = true
-                    )
+        if (!isNoRights(err)) return
+        pushLines(
+            listOf(
+                TermLine(
+                    L10n.s(
+                        "Нет прав: терминал работает только под root в режиме администратора. Вход medvemodem-app даёт лишь AT-команды модема (раздел «AT-команды»).",
+                        "No rights: the terminal works under root in administrator mode only. The medvemodem-app login gives only the modem's AT commands (“AT commands” section)."
+                    ),
+                    isMeta = true
                 )
             )
-        }
+        )
     }
 
     /** cd: поддержаны cd, cd ~, cd .., cd /abs, cd rel. */
@@ -2040,8 +2352,11 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
                         ?: board.optString("model").takeIf { it.isNotBlank() && !it.startsWith("{") }
                     modelName?.let { out.add(L10n.s("Модель", "Model") to it) }
 
-                    board.optString("hostname").takeIf { it.isNotBlank() }
-                        ?.let { out.add("Имя" to it) }
+                    // hostname есть не в каждой версии getBoardJSON — берём из ядра
+                    val hostname = board.optString("hostname").takeIf { it.isNotBlank() }
+                        ?: SystemInfo.readFile(base, token, "/proc/sys/kernel/hostname").first?.trim()
+                    hostname?.takeIf { it.isNotBlank() && it != "(none)" }
+                        ?.let { out.add(L10n.s("Имя", "Name") to it) }
                 } else if (err != null) {
                     out.add(L10n.s("Ошибка", "Error") to err)
                 }
@@ -2099,17 +2414,20 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
                 val zones = SystemInfo.thermals(base, token).first
                 val routerTemp = zones["cpu-thermal"] ?: zones.values.maxOrNull()
 
-                // Температура модема: AT-команда по модели
-                // (FM350/MTK: GTSENRDTEMP=1 — тысячные °C; Qualcomm: AT^TEMP?)
-                var modemTemp: Double? = null
-                if (devId != null) {
+                // Температура модема: сначала из снимка движка (cells → heat), иначе AT-команда по
+                // модели (FM350/MTK: GTSENRDTEMP=1 — тысячные °C; Qualcomm: AT^TEMP?). AT — только
+                // входу, которому оно разрешено (у medvemodem-app это галочка в LuCI)
+                var modemTemp: Double? = _state.value.snap?.device?.temp
+                    ?.replace(Regex("[^0-9.-]"), "")?.toDoubleOrNull()
+                if (devId != null && modemTemp == null && _state.value.access.atAllowed) {
                     val placeholders = listOf(32767.0, -32767.0, -32768.0, 65535.0, -127.0, -28479.0)
+                    val numRe = Regex("-?\\d+(?:\\.\\d+)?")
                     fun tempOf(ls: List<String>): Double? {
                         var best: Double? = null
                         for (line in ls) {
                             val body = line.substringAfter(":")
                             for (part in body.split(",")) {
-                                var v = part.trim().toDoubleOrNull() ?: continue
+                                var v = numRe.find(part)?.value?.toDoubleOrNull() ?: continue
                                 if (v == 0.0 || v in placeholders) continue
                                 if (v >= 1000 || v <= -1000) v /= 1000
                                 if (v >= -40 && v <= 125 && (best == null || v > (best ?: 0.0))) best = v
@@ -2153,8 +2471,12 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         val modemTemp: Double? = null
     )
 
-    /** Сохранить набор опций интерфейса (форма «Изменить»). */
-    fun saveIface(iface: String, values: Map<String, Any>, apply: Boolean = true) {
+    /**
+     * Сохранить набор опций интерфейса (форма «Изменить»). Сеть не перезапускается:
+     * как в LuCI, изменения вступают отдельным «Применить изменения сети»
+     * (network reload перезапускает всю сеть и Wi-Fi, на части плат Wi-Fi после него виснет).
+     */
+    fun saveIface(iface: String, values: Map<String, Any>) {
         val token = ubusToken ?: return
         val base = _state.value.settings.baseUrl
         viewModelScope.launch {
@@ -2162,14 +2484,10 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
             val err = withContext(Dispatchers.IO) {
                 UciConfig.setMany(base, token, "network", iface, values)
             }
-            if (err == null && apply) {
-                withContext(Dispatchers.IO) {
-                    Ubus.call(base, token, "network", "reload", org.json.JSONObject(), 40_000)
-                }
-            }
             _state.value = _state.value.copy(
                 cfg = _state.value.cfg.copy(
-                    message = err?.let { "Ошибка: $it" } ?: "Сохранено и применено"
+                    message = err?.let { "Ошибка: $it" }
+                        ?: L10n.s("Сохранено. Вступит в силу после «Применить изменения сети»", "Saved. Takes effect after “Apply network changes”")
                 )
             )
             loadNetwork()
@@ -2221,10 +2539,6 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         Actions.ifaceUpDown(base, token, name, up).also { if (it == null) loadNetwork() }
     }
 
-    fun setIfaceMetric(name: String, metric: Int) = action("$name: метрика $metric") { base, token ->
-        Actions.setMetric(base, token, name, metric).also { if (it == null) loadNetwork() }
-    }
-
     fun renewIface(name: String) = action("$name: перезапуск") { base, token ->
         Network.renew(base, token, name).also { if (it == null) loadNetwork() }
     }
@@ -2238,6 +2552,139 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
             if (err == null) loadPackages()
             err ?: (if (out.isNullOrBlank()) null else null)
         }
+
+    // ---------- Быстрый опрос движка (юстировка антенны) ----------
+
+    private var aimJob: Job? = null
+    private var aimActive = false
+    private var aimHeld = false
+
+    /**
+     * Аренда быстрого опроса (aim): пока открыт экран монитора, движок читает антенны,
+     * агрегацию и RSRP/SINR этого модема раз в 3 с. Продлевается каждые 20 с; без
+     * продления гаснет сама через 30 с — закрытое приложение ничего не оставляет включённым.
+     */
+    fun setAimActive(active: Boolean) {
+        if (aimActive == active) return
+        aimActive = active
+        aimJob?.cancel()
+        aimJob = null
+        if (!active) {
+            stopAim()
+            return
+        }
+        aimJob = viewModelScope.launch {
+            while (isActive) {
+                val token = ubusToken ?: break
+                val id = _state.value.modem.selectedId ?: break
+                val base = _state.value.settings.baseUrl
+                val r = withContext(Dispatchers.IO) {
+                    MedveModem.aim(base, token, id, if (aimHeld) "poll" else "start")
+                }
+                if (!isActive) break
+                val refused = r.data?.has("refused") == true
+                when {
+                    r.ok && !refused -> aimHeld = true
+                    r.denied -> {
+                        // входу не разрешён либо сессия умерла — не переспрашиваем
+                        aimHeld = false
+                        break
+                    }
+                    else -> {
+                        // движок отказал (модем приостановлен, восстановление, нет сессии) — не просим снова;
+                        // сбой сети/таймаут — повторим
+                        aimHeld = false
+                        if (refused) break
+                    }
+                }
+                delay(MedveModem.AIM_TTL_S * 1000L * 2 / 3)
+            }
+            aimHeld = false
+        }
+    }
+
+    private fun stopAim() {
+        if (!aimHeld) return
+        aimHeld = false
+        val token = ubusToken ?: return
+        val id = _state.value.modem.selectedId ?: return
+        val base = _state.value.settings.baseUrl
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { MedveModem.aim(base, token, id, "stop") }
+        }
+    }
+
+    // ---------- Тест скорости (силами движка: bg speedtest) ----------
+
+    /** Запуск фонового замера на роутере (тот же канал движка, что в LuCI). onResult — ошибка или null. */
+    fun speedStart(netdev: String, onResult: (String?) -> Unit) {
+        val key = "app-speed-" + (System.currentTimeMillis() / 1000)
+        val req = JSONObject()
+            .put("command", EngineSource.BG)
+            .put("params", JSONArray().put("speedtest").put(key).put(netdev))
+        ubusCall("file", "exec", req) { reply ->
+            val out = reply.data?.optString("stdout").orEmpty()
+            val err = reply.error
+                ?: if (out.contains("started")) null
+                else out.trim().ifBlank {
+                    L10n.s("Роутер не запустил замер", "The router did not start the test")
+                }
+            if (err == null) speedKey = key
+            onResult(err)
+        }
+    }
+
+    /** Опрос замера: (ещё идёт, результат). Ошибка — в outcome.error. */
+    fun speedPoll(onResult: (Boolean, EngineSpeedTest.Outcome?) -> Unit) {
+        val key = speedKey ?: return onResult(false, null)
+        val req = JSONObject()
+            .put("command", EngineSource.BG)
+            .put("params", JSONArray().put("get").put(key))
+        ubusCall("file", "exec", req) { reply ->
+            if (!reply.ok) {
+                speedKey = null
+                return@ubusCall onResult(false, EngineSpeedTest.Outcome(error = reply.error))
+            }
+            val out = reply.data?.optString("stdout").orEmpty()
+            val outcome = EngineSpeedTest.parse(out)
+            if (outcome == null && !out.startsWith("running")) {
+                speedKey = null
+                return@ubusCall onResult(
+                    false,
+                    EngineSpeedTest.Outcome(error = L10n.s("Замер не завершился", "The test did not finish"))
+                )
+            }
+            if (outcome != null) speedKey = null
+            onResult(outcome == null, outcome)
+        }
+    }
+
+    /**
+     * Токен закрытого CGI телеметрии: берётся с роутера (и создаётся, если его ещё нет —
+     * тогда CGI перестаёт быть открытым для всей сети) и хранится в профиле шифром Keystore.
+     * Запасной источник данных без входа; сам CGI отвечает только с этим токеном.
+     */
+    fun syncTelemetryToken(onDone: (String?) -> Unit) {
+        val script =
+            "[ -n \"\$(uci -q get modem-telemetry.main.token)\" ] || { " +
+                "uci set modem-telemetry.main.token=\$(tr -dc a-f0-9 </dev/urandom 2>/dev/null | head -c 32); " +
+                "uci commit modem-telemetry; }; uci -q get modem-telemetry.main.token"
+        ubusCall(
+            "file", "exec",
+            JSONObject().put("command", "/bin/sh").put("params", JSONArray().put("-c").put(script))
+        ) { reply ->
+            val tok = reply.data?.optString("stdout")?.trim().orEmpty()
+            if (!reply.ok || tok.isEmpty()) {
+                return@ubusCall onDone(reply.error ?: L10n.s("Токен телеметрии получить не удалось", "Could not get the telemetry token"))
+            }
+            val p = activeProfile(_state.value.settings.baseUrl)
+            if (p != null) {
+                profilesRepo.upsert(p.withToken(tok))
+                _state.value = _state.value.copy(profiles = profilesRepo.list())
+            }
+            onDone(null)
+        }
+    }
 
     override fun onCleared() {
         job?.cancel()

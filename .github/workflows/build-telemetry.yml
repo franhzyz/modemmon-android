@@ -32,8 +32,27 @@ jobs:
       - name: Collect apk
         run: |
           mkdir -p out
-          find sdk/bin/packages -name 'modem-telemetry*.apk' -exec cp {} out/ \;
+          find sdk/bin/packages -name 'modem-telemetry*.apk' -exec cp {} out/ ";"
           ls -la out/
+
+      # Пакет подписывается, если в репозитории есть секрет APK_SIGN_KEY (ключ OpenSSL в PEM).
+      # Тогда на роутер один раз ставится открытый ключ modemmon-apk-pub.pem, и пакет
+      # устанавливается штатным `apk add` — без приучающего к небезопасному флага --allow-untrusted.
+      - name: Sign apk (only with the APK_SIGN_KEY secret)
+        env:
+          SIGN_KEY: ${{ secrets.APK_SIGN_KEY }}
+        run: |
+          if [ -z "$SIGN_KEY" ]; then
+            echo "APK_SIGN_KEY is not set: the package stays unsigned (needs --allow-untrusted)"
+            exit 0
+          fi
+          printf '%s\n' "$SIGN_KEY" > "$RUNNER_TEMP/sign-key.pem"
+          chmod 600 "$RUNNER_TEMP/sign-key.pem"
+          apk_host="$(ls sdk/staging_dir/host/bin/apk)"
+          for f in out/*.apk; do "$apk_host" adbsign --sign-key "$RUNNER_TEMP/sign-key.pem" --commit "$f"; done
+          openssl pkey -in "$RUNNER_TEMP/sign-key.pem" -pubout -out out/modemmon-apk-pub.pem
+          rm -f "$RUNNER_TEMP/sign-key.pem"
+          for f in out/*.apk; do "$apk_host" adbdump "$f" | grep -i -m1 'signature' || true; done
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -45,4 +64,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload v0.1.0-alpha out/*.apk --clobber --repo franhzyz/modemmon-android
+          shopt -s nullglob
+          gh release upload v0.1.0-alpha out/*.apk out/*.pem --clobber --repo franhzyz/modemmon-android

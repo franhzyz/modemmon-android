@@ -15,4 +15,7 @@ config modem-telemetry 'main'
 	option ubus_cells '1'
 	option iface_sync '0'
 	option snapshot_ttl '3'
+	# /cgi-bin/modem-telemetry answers only with this token (X-Auth-Token header).
+	# Empty = closed. Create one: uci set modem-telemetry.main.token="$(tr -dc a-f0-9 </dev/urandom | head -c 32)"; uci commit modem-telemetry
+	option token ''
 

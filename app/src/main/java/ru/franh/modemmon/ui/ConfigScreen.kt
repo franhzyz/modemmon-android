@@ -60,6 +60,7 @@ fun ConfigScreen(
 ) {
     val c = state.cfg
     var filter by remember(config, onlySection) { mutableStateOf("") }
+    var confirmApply by remember { mutableStateOf(false) }
 
     LaunchedEffect(config, onlySection, state.ubus.connected) {
         if (state.ubus.connected && c.name != config) vm.loadConfig(config)
@@ -114,13 +115,38 @@ fun ConfigScreen(
             if (config == "network") {
                 Spacer(Modifier.height(10.dp))
                 Button(
-                    onClick = { vm.applyNetwork() },
+                    onClick = { confirmApply = true },
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = Accent)
                 ) {
                     Text("Применить изменения сети", fontWeight = FontWeight.SemiBold)
                 }
             }
+        }
+
+        // network reload перезапускает всю сеть и Wi-Fi (на части плат Wi-Fi после него виснет) —
+        // только по явному подтверждению, как «Save & Apply» в LuCI
+        if (confirmApply) {
+            AlertDialog(
+                onDismissRequest = { confirmApply = false },
+                title = { Text("Применить изменения сети?") },
+                text = {
+                    Text(
+                        "Роутер перечитает /etc/config/network и перезапустит изменившиеся подключения: " +
+                            "на минуту пропадут интернет и Wi-Fi у всех устройств. На некоторых платах " +
+                            "Wi-Fi после этого не поднимается до перезагрузки."
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmApply = false
+                        vm.applyNetwork()
+                    }) { Text("Применить", color = Bad) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmApply = false }) { Text("Отмена", color = Muted) }
+                }
+            )
         }
 
         Spacer(Modifier.height(8.dp))

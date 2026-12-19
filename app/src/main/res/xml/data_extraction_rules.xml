@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Резервное копирование выключено целиком (allowBackup="false"); здесь — та же граница для
+  облачного бэкапа и переноса между устройствами на Android 12+: в настройках лежат адреса
+  роутеров и шифр паролей ключом Keystore, который на другом устройстве не расшифруется.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="modemmon.xml" />
+        <exclude domain="sharedpref" path="modemmon_pins.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="modemmon.xml" />
+        <exclude domain="sharedpref" path="modemmon_pins.xml" />
+    </device-transfer>
+</data-extraction-rules>

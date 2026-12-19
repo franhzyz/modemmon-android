@@ -156,6 +156,9 @@ private fun DevicesCard(m: ModemUiState, vm: ModemViewModel) {
                             append(d.vidpid)
                             d.iface?.let { append(" · $it") }
                             if (!d.ok && d.reason != null) append(" · ${d.reason}")
+                            // приостановленный владельцем и вынутый модем: карточка серая, действий нет
+                            if (!d.present) append(" · отключён")
+                            if (d.frozen) append(" · приостановлен")
                         },
                         color = Muted,
                         fontSize = 11.sp,

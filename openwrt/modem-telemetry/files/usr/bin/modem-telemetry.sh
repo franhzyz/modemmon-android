@@ -681,6 +681,38 @@ temperature_line_value() {
         }'
 }
 
+# Parse both known temperature payloads: Fibocom-style +GTSENRDTEMP and
+# Telit/T99W175 AT^TEMP? lines (TSENS / Skin Sensor / PA).
+temperature_value_any() {
+    temp_sensor=""
+    temp_c=$(printf '%s\n' "$at_temperature_output" | awk '
+        /\+GTSENRDTEMP:/ {
+            body = $0
+            sub(/^[^:]*:/, "", body)
+            sub(/^[[:space:]]*[0-9]+[[:space:]]*,/, "", body)
+            n = split(body, a, ",")
+            for (i = 1; i <= n; i++) {
+                v = a[i] + 0
+                if (v == 0) continue
+                if (v >= 65000 || v == 32767 || v == -32767 || v == -32768 || v == 65535 || v == -127 || v == -28479) continue
+                if (v >= 1000 || v <= -1000) v /= 1000
+                if (v >= -40 && v <= 125 && (best == "" || v > best)) best = v
+            }
+        }
+        END { if (best != "") printf "%.1f", best }')
+    [ -n "$temp_c" ] && { temp_sensor="GTSENRDTEMP"; return 0; }
+
+    for sensor in TSENS 'Skin Sensor' PA; do
+        temp_c=$(temperature_line_value "$sensor")
+        if [ -n "$temp_c" ]; then
+            temp_sensor=$sensor
+            return 0
+        fi
+    done
+    temp_c=""
+    return 1
+}
+
 save_temperature_cache() {
     temperature_cache_tmp="${TEMP_CACHE}.tmp.$$"
     if printf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
@@ -818,36 +850,24 @@ EOF_CACHE
     # Skin Sensor remain available as separate schema-v2 fields.
     at_temp_status=""
     if command -v medvemodem >/dev/null 2>&1; then
-        at_temperature_output=$(COMMAND_TIMEOUT="$AT_TEMP_TIMEOUT" \
-            run_limited medvemodem at "$MEDVEMODEM_DEVICE" 'AT+GTSENRDTEMP=1')
-        if printf '%s\n' "$at_temperature_output" |
-            grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
-            temp_c=$(printf '%s\n' "$at_temperature_output" | awk '
-                /\+GTSENRDTEMP:/ {
-                    body = $0
-                    sub(/^[^:]*:/, "", body)
-                    sub(/^[[:space:]]*[0-9]+[[:space:]]*,/, "", body)
-                    n = split(body, a, ",")
-                    for (i = 1; i <= n; i++) {
-                        v = a[i] + 0
-                        if (v == 0) continue
-                        if (v >= 65000 || v == 32767 || v == -32767 || v == -32768 || v == 65535 || v == -127 || v == -28479) continue
-                        if (v >= 1000 || v <= -1000) v /= 1000
-                        if (v >= -40 && v <= 125 && (best == "" || v > best)) best = v
-                    }
-                }
-                END { if (best != "") printf "%.1f", best }')
-            temp_sensor="GTSENRDTEMP"
-            if [ -n "$temp_c" ]; then
-                temp_source="at_temp"
-                temp_status="available"
-                save_temperature_cache
-                return
-            fi
-            at_temp_status="at_not_reported"
-        else
-            at_temp_status="at_command_failed"
-        fi
+        # Different modems answer different AT presets. Try the known ones in
+        # order and stop at the first payload we can actually parse. This keeps
+        # the fix in our telemetry, not in the MedveModem engine.
+        for temp_cmd in 'AT+GTSENRDTEMP=1' 'AT^TEMP?' 'AT+ETHERNAL?' 'AT+QTEMP?'; do
+            at_temperature_output=$(COMMAND_TIMEOUT="$AT_TEMP_TIMEOUT" \
+                run_limited medvemodem at "$MEDVEMODEM_DEVICE" "$temp_cmd") || continue
+            printf '%s\n' "$at_temperature_output" |
+                grep -q '"ok"[[:space:]]*:[[:space:]]*true' || continue
+            temperature_value_any || continue
+            temp_pa_c=$(temperature_line_value 'PA')
+            temp_skin_c=$(temperature_line_value 'Skin Sensor')
+            temp_tsens_c=$(temperature_line_value 'TSENS')
+            temp_source="at_temp"
+            temp_status="available"
+            save_temperature_cache
+            return
+        done
+        at_temp_status="at_command_failed"
     else
         at_temp_status="medvemodem_not_installed"
     fi

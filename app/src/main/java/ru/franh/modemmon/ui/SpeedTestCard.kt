@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -32,22 +34,27 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
+import ru.franh.modemmon.data.EngineSpeedTest
 import ru.franh.modemmon.ui.theme.Accent
 import ru.franh.modemmon.ui.theme.Bad
 import ru.franh.modemmon.ui.theme.Good
 import ru.franh.modemmon.ui.theme.Muted
 import ru.franh.modemmon.ui.theme.SurfaceHigh
+import ru.franh.modemmon.util.Fmt
+import ru.franh.modemmon.util.L10n
 import ru.franh.modemmon.vm.ModemViewModel
 import ru.franh.modemmon.vm.UiState
+import kotlin.coroutines.resume
 
 /**
- * Спидтест через роутер — Яндекс.Интернетометр (yandex.ru/internet API).
- * Замер запускается В ФОНЕ на роутере (результат в /tmp/mm_speed_result),
- * приложение опрашивает статус раз в 2 с — короткие вызовы не упираются
- * в таймаут ubus (8 с). DNS-фейки forkop обходятся через --resolve с
- * настоящим IPv4, поэтому замер идёт напрямую по выбранному каналу.
+ * Спидтест силами движка MedveModem (/usr/libexec/medvemodem/bg speedtest <ключ> <netdev>):
+ * замер идёт в фоне на роутере через выбранный канал, приложение опрашивает результат.
+ * Движок пробует Яндекс.Интернетометр, затем резервные серверы. Этим же вызовом пользуется
+ * LuCI, и он разрешён входу приложения — своих скриптов на роутер не нужно.
+ * Тест тратит 30–100 МБ трафика модема: перед запуском спрашиваем.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -55,133 +62,85 @@ fun SpeedTestCard(state: UiState, vm: ModemViewModel) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var phase by remember { mutableStateOf("") }
-    var downMbps by remember { mutableStateOf<Double?>(null) }
-    var upMbps by remember { mutableStateOf<Double?>(null) }
-    var pingMs by remember { mutableStateOf<Double?>(null) }
+    var outcome by remember { mutableStateOf<EngineSpeedTest.Outcome?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    var iface by remember { mutableStateOf("") } // "" = авто (маршрут по умолчанию)
-    var ifaces by remember { mutableStateOf(listOf<String>()) }
+    var confirm by remember { mutableStateOf(false) }
+    var iface by remember { mutableStateOf("") }
+    var found by remember { mutableStateOf(listOf<String>()) }
 
-    // Список аплинков роутера: pppoe*/wan* — кабель, wwan*/usb*/qmi* — модем
-    LaunchedEffect(Unit) {
-        val listReq = JSONObject().put("command", "/bin/sh").put(
-            "params", JSONArray().put("-c").put(
-                "ip -o link show | awk -F': ' '{print \$2}' | " +
-                "grep -E '^(pppoe|wwan|usb|qmi|wan)' | grep -v '@'; exit 0"
+    // Каналы замера: сетевые устройства модемов движка; кабельные — только администратору
+    LaunchedEffect(state.ubus.connected, state.access.admin, state.modem.devices.size) {
+        if (!state.ubus.connected) return@LaunchedEffect
+        found = state.modem.devices.mapNotNull { it.netdev }
+        vm.loadChannels { list, _ ->
+            val wired = if (state.access.admin) {
+                list.filter { it.deviceId == null }.map { it.dev }
+            } else emptyList()
+            found = (found + wired).filter { it.isNotBlank() }
+        }
+        if (state.access.admin) {
+            val listReq = JSONObject().put("command", "/bin/sh").put(
+                "params", JSONArray().put("-c").put(
+                    "ip -o link show | awk -F': ' '{print \$2}' | " +
+                        "grep -E '^(pppoe|wwan|usb|qmi|wan)' | grep -v '@'; exit 0"
+                )
             )
-        )
-        vm.ubusCall("file", "exec", listReq) { reply ->
-            val names = reply.data?.optString("stdout").orEmpty()
-                .trim().split("\n").map { it.trim() }.filter { it.isNotEmpty() }
-            if (names.isNotEmpty()) ifaces = names.distinct().take(4)
+            vm.ubusCall("file", "exec", listReq) { reply ->
+                val names = reply.data?.optString("stdout").orEmpty()
+                    .trim().split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+                if (names.isNotEmpty()) found = (found + names).filter { it.isNotBlank() }
+            }
         }
     }
+    val ifaces = found.distinct().take(8)
+    // выбранный канал: иначе первый из найденных
+    val selected = if (iface in ifaces) iface else ifaces.firstOrNull().orEmpty()
 
     fun ifaceLabel(n: String): String = when {
-        n.startsWith("wwan") || n.startsWith("qmi") -> "Модем ($n)"
-        n.startsWith("usb") || n.startsWith("pppoe") || n.contains("wan") -> "Кабель ($n)"
+        n.startsWith("wwan") || n.startsWith("qmi") || n.startsWith("usb") -> L10n.s("Модем", "Modem") + " ($n)"
         else -> n
     }
 
     fun runTest() {
+        val netdev = selected.ifBlank { return }
         busy = true
-        downMbps = null; upMbps = null; pingMs = null; error = null
-        phase = "Запуск…"
-
-        val safeIface = iface.replace(Regex("[^a-zA-Z0-9._-]"), "")
-        val bind = if (safeIface.isBlank()) "" else "--interface $safeIface "
-
-        val script =
-            "rm -f /tmp/mm_speed_phase /tmp/mm_speed_result; " +
-            "{ " +
-            "echo \"down\" > /tmp/mm_speed_phase; " +
-            "j=\$(curl -s -m 8 -H 'Referer: https://yandex.ru/internet/' " +
-            "\"https://yandex.ru/internet/api/v0/get-probes?t=\$(date +%s000)\"); " +
-            "durl=\$(echo \"\$j\" | grep -o 'https://[^\"]*probes/50mb[^\"]*' | head -1); " +
-            "uurl=\$(echo \"\$j\" | grep -o 'https://[^\"]*upload[^\"]*' | head -1); " +
-            "purl=\$(echo \"\$j\" | grep -o 'https://[^\"]*/ping[^\"]*' | head -1); " +
-            "if [ -z \"\$durl\" ]; then echo err > /tmp/mm_speed_result; exit 0; fi; " +
-            // res(): настоящий IPv4 — nslookup, при неудаче DoH 1.1.1.1 (DNS на роутере бывает нестабилен)
-            "res() { r=\$(nslookup \"\$1\" 77.88.8.8 2>/dev/null | awk '/Address/{print \$NF}' | " +
-            "grep -E '^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+\$' | head -1); " +
-            "[ -n \"\$r\" ] && { echo \"\$r\"; return; }; " +
-            "r=\$(curl -s -m 6 \"https://1.1.1.1/dns-query?name=\$1&type=A\" -H 'accept: application/dns-json' | " +
-            "grep -o '\"data\":\"[0-9.]*\"' | head -1 | cut -d'\"' -f4); " +
-            "[ -n \"\$r\" ] && { echo \"\$r\"; return; }; }; " +
-            "dhost=\$(echo \"\$durl\" | sed -e 's|https://||' -e 's|/.*||'); " +
-            "uhost=\$(echo \"\$uurl\" | sed -e 's|https://||' -e 's|/.*||'); " +
-            "phost=\$(echo \"\$purl\" | sed -e 's|https://||' -e 's|/.*||'); " +
-            "dip=\$(res \"\$dhost\"); uip=\$(res \"\$uhost\"); pip=\$(res \"\$phost\"); " +
-            // --resolve только если IP получен; иначе обычный путь (fake-ip через Clash)
-            "dargs=\"\"; [ -n \"\$dip\" ] && dargs=\"--resolve \$dhost:443:\$dip\"; " +
-            "uargs=\"\"; [ -n \"\$uip\" ] && uargs=\"--resolve \$uhost:443:\$uip\"; " +
-            "pargs=\"\"; [ -n \"\$pip\" ] && pargs=\"--resolve \$phost:443:\$pip\"; " +
-            "d=\$(curl -s -o /dev/null --max-time 10 " + bind + "\$dargs " +
-            "-w '%{speed_download}' \"\$durl&rid=mm\$(date +%s)\" 2>/dev/null); " +
-            "echo \"up\" > /tmp/mm_speed_phase; " +
-            "head -c 10485760 /dev/zero > /tmp/mm_up.bin 2>/dev/null; " +
-            "u=\$(curl -s -o /dev/null --max-time 15 " + bind + "\$uargs " +
-            "-X POST -H 'Content-Type: application/octet-stream' " +
-            "--data-binary @/tmp/mm_up.bin -w '%{speed_upload}' " +
-            "\"\$uurl&rid=mm\$(date +%s)\" 2>/dev/null); " +
-            "rm -f /tmp/mm_up.bin; " +
-            "echo \"ping\" > /tmp/mm_speed_phase; " +
-            "p=\$(curl -s -o /dev/null -m 3 " + bind + "\$pargs " +
-            "-w '%{time_starttransfer}' \"\$purl&rid=mm1\" 2>/dev/null); " +
-            "echo \"\$d \$u \$p\" > /tmp/mm_speed_result; " +
-            "} >/dev/null 2>&1 </dev/null & echo started"
-
-        val startReq = JSONObject().put("command", "/bin/sh").put(
-            "params", JSONArray().put("-c").put(script)
-        )
-
-        vm.ubusCall("file", "exec", startReq) { reply ->
-            if (!reply.ok) {
-                error = reply.error
-                phase = "ошибка"
+        phase = L10n.s("Запуск…", "Starting…")
+        outcome = null
+        error = null
+        vm.speedStart(netdev) { err ->
+            if (err != null) {
+                error = err
+                phase = ""
                 busy = false
-                return@ubusCall
+                return@speedStart
             }
-            // Опрос: короткие exec-вызовы раз в 2 с, до ~50 с
+            phase = L10n.s("Замер идёт (~20 с)…", "Measuring (~20 s)…")
             scope.launch {
-                var attempts = 0
-                while (busy && attempts < 25) {
+                // опрос раз в 2 с, до ~80 с
+                repeat(40) {
                     delay(2000)
-                    attempts++
-                    val pollReq = JSONObject().put("command", "/bin/sh").put(
-                        "params", JSONArray().put("-c").put(
-                            "cat /tmp/mm_speed_phase 2>/dev/null; echo ---; " +
-                            "cat /tmp/mm_speed_result 2>/dev/null; exit 0"
-                        )
-                    )
-                    vm.ubusCall("file", "exec", pollReq) { r ->
-                        val out = r.data?.optString("stdout").orEmpty()
-                        val idx = out.indexOf("---")
-                        val ph = (if (idx >= 0) out.substring(0, idx) else out).trim()
-                        val res = (if (idx >= 0) out.substring(idx + 3) else "").trim()
-                        if (ph.isNotEmpty()) phase = when (ph) {
-                            "down" -> "Замер скачивания…"
-                            "up" -> "Замер отдачи…"
-                            "ping" -> "Замер пинга…"
-                            else -> ph
-                        }
-                        if (res.isNotEmpty()) {
-                            if (res == "err") {
-                                error = "Роутер не получил серверы замера"
-                            } else {
-                                val pr = res.trim().split(Regex("\\s+"))
-                                downMbps = pr.getOrNull(0)?.toDoubleOrNull()?.let { it * 8 / 1_000_000 }
-                                upMbps = pr.getOrNull(1)?.toDoubleOrNull()?.let { it * 8 / 1_000_000 }
-                                pingMs = pr.getOrNull(2)?.toDoubleOrNull()?.let { it * 1000 }
-                            }
-                            busy = false
+                    val (running, o) = suspendCancellableCoroutine<Pair<Boolean, EngineSpeedTest.Outcome?>> { cont ->
+                        vm.speedPoll { r, res ->
+                            if (cont.isActive) cont.resume(r to res)
                         }
                     }
+                    if (o != null) {
+                        outcome = o
+                        o.error?.let { error = it }
+                        busy = false
+                        phase = ""
+                        return@launch
+                    }
+                    if (!running) {
+                        error = L10n.s("Замер не завершился", "The test did not finish")
+                        busy = false
+                        phase = ""
+                        return@launch
+                    }
                 }
-                if (busy) {
-                    error = "Не дождались результата замера (таймаут)"
-                    busy = false
-                }
+                error = L10n.s("Не дождались результата замера (таймаут)", "Timed out waiting for the test result")
+                busy = false
+                phase = ""
             }
         }
     }
@@ -191,25 +150,18 @@ fun SpeedTestCard(state: UiState, vm: ModemViewModel) {
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            SectionLabel("Спидтест (Яндекс)")
+            SectionLabel(L10n.s("Спидтест", "Speed test"))
             Spacer(Modifier.weight(1f))
             if (busy) Text(phase, fontSize = 12.sp, color = Muted)
         }
 
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
-                onClick = { iface = "" },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (iface.isEmpty()) Accent else SurfaceHigh,
-                    contentColor = if (iface.isEmpty()) Color.Black else Accent
-                )
-            ) { Text("Авто", fontSize = 12.sp) }
             ifaces.forEach { n ->
                 Button(
                     onClick = { iface = n },
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (iface == n) Accent else SurfaceHigh,
-                        contentColor = if (iface == n) Color.Black else Accent
+                        containerColor = if (selected == n) Accent else SurfaceHigh,
+                        contentColor = if (selected == n) Color.Black else Accent
                     )
                 ) { Text(ifaceLabel(n), fontSize = 12.sp) }
             }
@@ -218,13 +170,20 @@ fun SpeedTestCard(state: UiState, vm: ModemViewModel) {
         Spacer(Modifier.height(10.dp))
 
         Button(
-            onClick = { runTest() },
-            enabled = !busy,
+            onClick = { confirm = true },
+            enabled = !busy && ifaces.isNotEmpty(),
             colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color.Black),
             modifier = Modifier.fillMaxWidth()
-        ) { Text("Запустить спидтест", fontWeight = FontWeight.SemiBold) }
+        ) { Text(L10n.s("Запустить спидтест", "Start speed test"), fontWeight = FontWeight.SemiBold) }
+        if (ifaces.isEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                L10n.s("Нет каналов для замера: нет входа в роутер либо модем не подключён", "No channel to measure: not logged in or the modem is not connected"),
+                fontSize = 11.sp, color = Muted
+            )
+        }
 
-        if (downMbps != null || upMbps != null || pingMs != null) {
+        outcome?.let { o ->
             Spacer(Modifier.height(8.dp))
             Column(
                 Modifier
@@ -233,12 +192,17 @@ fun SpeedTestCard(state: UiState, vm: ModemViewModel) {
                     .background(SurfaceHigh)
                     .padding(10.dp)
             ) {
-                ResultRow("Скачивание", downMbps?.let { "%.1f Мбит/с".format(it) }, Good)
+                ResultRow(L10n.s("Скачивание", "Download"), speedText(o.downAvg, o.downPeak), Good)
                 Spacer(Modifier.height(4.dp))
-                ResultRow("Отдача", upMbps?.let { "%.1f Мбит/с".format(it) }, Accent)
-                pingMs?.let {
+                ResultRow(L10n.s("Отдача", "Upload"), speedText(o.upAvg, o.upPeak), Accent)
+                val used = listOfNotNull(o.downBytes, o.upBytes).sum()
+                if (used > 0) {
                     Spacer(Modifier.height(4.dp))
-                    ResultRow("Пинг", "%.0f мс".format(it), Accent)
+                    ResultRow(L10n.s("Трафик теста", "Test traffic"), Fmt.bytes(used), Muted)
+                }
+                o.server?.let {
+                    Spacer(Modifier.height(4.dp))
+                    ResultRow(L10n.s("Сервер", "Server"), it, Muted)
                 }
             }
         }
@@ -250,10 +214,48 @@ fun SpeedTestCard(state: UiState, vm: ModemViewModel) {
 
         Spacer(Modifier.height(4.dp))
         Text(
-            "Замер Яндекс.Интернетометра с роутера по выбранному каналу. ~20-40 с.",
+            L10n.s(
+                "Замер с роутера через выбранный канал (Яндекс.Интернетометр, при недоступности — резервные серверы). " +
+                    "~20 с и 30–100 МБ трафика модема: при лимитном тарифе это заметно.",
+                "Measured on the router through the selected channel (Yandex Internetometer, reserve servers otherwise). " +
+                    "~20 s and 30–100 MB of modem traffic: noticeable on a limited plan."
+            ),
             fontSize = 11.sp, color = Muted
         )
     }
+
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text(L10n.s("Запустить тест скорости?", "Start the speed test?")) },
+            text = {
+                Text(
+                    L10n.s(
+                        "Тест идёт ~20 с и тратит 30–100 МБ трафика модема через ${ifaceLabel(selected)}. " +
+                            "При лимитном тарифе проверьте остаток.",
+                        "The test takes ~20 s and uses 30–100 MB of modem traffic through ${ifaceLabel(selected)}. " +
+                            "On a limited plan check the remaining quota."
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirm = false
+                    runTest()
+                }) { Text(L10n.s("Запустить", "Start")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirm = false }) { Text(L10n.s("Отмена", "Cancel"), color = Muted) }
+            }
+        )
+    }
+}
+
+/** «средняя / пиковая» Мбит/с. */
+private fun speedText(avg: Double?, peak: Double?): String? {
+    val a = avg ?: return null
+    val p = peak ?: return String.format(java.util.Locale.US, "%.1f", a)
+    return String.format(java.util.Locale.US, "%.1f / %.1f", a, p)
 }
 
 @Composable
@@ -262,10 +264,10 @@ private fun ResultRow(label: String, value: String?, color: Color) {
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(label, fontSize = 13.sp, color = Muted, modifier = Modifier.width(110.dp))
+        Text(label, fontSize = 13.sp, color = Muted, modifier = Modifier.width(130.dp))
         Text(
             value ?: "—",
-            fontSize = 16.sp,
+            fontSize = 15.sp,
             fontWeight = FontWeight.SemiBold,
             color = color,
             fontFamily = FontFamily.Monospace

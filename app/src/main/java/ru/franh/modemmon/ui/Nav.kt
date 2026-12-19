@@ -143,6 +143,8 @@ fun navItem(id: String): NavItem =
 fun AppDrawer(
     current: String,
     hidden: Set<String> = emptySet(),
+    /** Разделы администратора, недоступные этому входу: помечаются замком. */
+    locked: Set<String> = emptySet(),
     onSelect: (String) -> Unit
 ) {
     // Раскрыта только та группа, в которой находится текущий экран.
@@ -199,7 +201,12 @@ fun AppDrawer(
                 if (open) {
                     section.items.forEach { item ->
                         NavigationDrawerItem(
-                            label = { Text(item.title, fontSize = 14.sp) },
+                            label = {
+                                Text(
+                                    item.title + if (item.id in locked) " 🔒" else "",
+                                    fontSize = 14.sp
+                                )
+                            },
                             icon = { Icon(item.icon, contentDescription = null) },
                             selected = current == item.id,
                             onClick = { onSelect(item.id) },

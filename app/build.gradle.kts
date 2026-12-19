@@ -14,8 +14,8 @@ android {
         applicationId = "ru.franh.modemmon"
         minSdk = 24
         targetSdk = 34
-        versionCode = 10
-        versionName = "2.7"
+        versionCode = 14
+        versionName = "2.8.0"
         vectorDrawables { useSupportLibrary = true }
     }
 
@@ -80,6 +80,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.ui:ui-tooling-preview")
+
+    // QR-сканер для кода входа из LuCI (ZXing); право CAMERA запрашивает сам при первом открытии
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

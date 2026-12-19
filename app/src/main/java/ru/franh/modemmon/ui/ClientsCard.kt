@@ -48,6 +48,15 @@ data class MmClient(
 )
 
 /**
+ * Список клиентов LAN одним вызовом: секции [leases] (аренды DHCP), [arp] (соседи),
+ * [wifi] (ассоциации Wi-Fi). Его же прогоняет самопроверка debug-сборки.
+ */
+internal const val CLIENTS_SCRIPT =
+    "echo \"[leases]\"; cat /tmp/dhcp.leases 2>/dev/null | awk '{print \$2\" \"\$3\" \"\$4}'; " +
+        "echo \"[arp]\"; ip neigh show 2>/dev/null | awk '\$0 ~ /lladdr/ {ip=\$1; dev=\$3; mac=\"\"; for(i=1;i<=NF;i++) if(\$i==\"lladdr\") mac=\$(i+1); print mac\" \"\$1\" \"\$3}'; " +
+        "echo \"[wifi]\"; for d in \$(iwinfo 2>/dev/null | awk '/ESSID/{print \$1}'); do iwinfo \"\$d\" assoclist 2>/dev/null | awk -v d=\"\$d\" '/^[0-9A-Fa-f][0-9A-Fa-f]:/{print \$1\" \"d}'; done; exit 0"
+
+/**
  * Все клиенты локальной сети (как «Аренды DHCP» в LuCI, но шире):
  * DHCP-аренды + ARP-таблица + Wi-Fi-ассоциации, склеенные по MAC.
  */
@@ -58,10 +67,7 @@ fun ClientsCard(state: UiState, vm: ModemViewModel) {
 
     fun load() {
         busy = true
-        val script =
-            "echo \"[leases]\"; cat /tmp/dhcp.leases 2>/dev/null | awk '{print \$2\" \"\$3\" \"\$4}'; " +
-            "echo \"[arp]\"; ip neigh show 2>/dev/null | awk '\$0 ~ /lladdr/ {ip=\$1; dev=\$3; mac=\"\"; for(i=1;i<=NF;i++) if(\$i==\"lladdr\") mac=\$(i+1); print mac\" \"\$1\" \"\$3; exit 0'; " +
-            "echo \"[wifi]\"; for d in \$(iwinfo 2>/dev/null | awk '/ESSID/{print \$1}'); do iwinfo \"\$d\" assoclist 2>/dev/null | awk -v d=\"\$d\" '/^[0-9A-Fa-f][0-9A-Fa-f]:/{print \$1\" \"d}'; done; exit 0"
+        val script = CLIENTS_SCRIPT
         val req = JSONObject().put("command", "/bin/sh").put(
             "params", JSONArray().put("-c").put(script)
         )

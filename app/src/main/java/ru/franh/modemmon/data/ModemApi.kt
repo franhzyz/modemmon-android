@@ -7,7 +7,12 @@ import java.net.URL
 /** Тонкий HTTP-клиент: без сторонних библиотек, с таймаутами и понятными ошибками. */
 object ModemApi {
 
-    fun fetch(url: String, timeoutMs: Int = 5000): ModemSnapshot {
+    /**
+     * GET CGI телеметрии. [token] — ключ доступа (uci modem-telemetry.main.token на роутере):
+     * CGI закрыт и отвечает только с ним. Токен идёт стандартным заголовком Authorization
+     * (uhttpd передаёт его сценарию; произвольные заголовки вроде X-Auth-Token — нет).
+     */
+    fun fetch(url: String, timeoutMs: Int = 5000, token: String? = null): ModemSnapshot {
         var conn: HttpURLConnection? = null
         return try {
             val u = URL(url)
@@ -18,7 +23,8 @@ object ModemApi {
                 instanceFollowRedirects = true
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Cache-Control", "no-cache")
-                setRequestProperty("User-Agent", "ModemMon/2.0")
+                setRequestProperty("User-Agent", "ModemMon/2.8")
+                if (token != null) setRequestProperty("Authorization", "Bearer $token")
             }
             val code = conn.responseCode
             if (code !in 200..299) {

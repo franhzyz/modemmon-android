@@ -1,0 +1,49 @@
+{
+	"modemmon-admin": {
+		"description": "ModemMon: разделы администратора — терминал, файлы конфигурации, сеть и службы. Ставится только пакетом modem-telemetry по решению владельца роутера и действует только для полного входа (root); входу приложения (medvemodem-app) эти права не нужны",
+		"read": {
+			"file": {
+				"/proc/*": [ "read" ],
+				"/sys/class/thermal/*": [ "read" ],
+				"/sys/devices/system/cpu/*": [ "read" ],
+				"/etc/config/*": [ "read" ],
+				"/etc/crontabs/*": [ "read" ],
+				"/etc/init.d/*": [ "read" ],
+				"/etc/openwrt_release": [ "read" ],
+				"/etc/openwrt_version": [ "read" ],
+				"/tmp/*": [ "list", "read" ]
+			},
+			"ubus": {
+				"file": [ "read", "stat", "lstat" ],
+				"iwinfo": [ "devices", "info", "scan", "assoclist" ],
+				"luci.wireguard": [ "*" ],
+				"luci.amneziawg": [ "*" ]
+			}
+		},
+		"write": {
+			"file": {
+				"/bin/sh": [ "exec" ],
+				"/bin/ps": [ "exec" ],
+				"/bin/ping": [ "exec" ],
+				"/bin/ls": [ "exec" ],
+				"/bin/cp": [ "exec" ],
+				"/usr/bin/curl": [ "exec" ],
+				"/usr/bin/apk": [ "exec" ],
+				"/usr/bin/etherwake": [ "exec" ],
+				"/sbin/ip": [ "exec" ],
+				"/sbin/fw4": [ "exec" ],
+				"/sbin/sysupgrade": [ "exec" ],
+				"/usr/libexec/modemmon/mmterm": [ "exec" ],
+				"/etc/init.d/*": [ "exec" ],
+				"/etc/crontabs/*": [ "write" ],
+				"/etc/config/*": [ "write" ],
+				"/tmp/*": [ "write" ]
+			},
+			"ubus": {
+				"file": [ "exec", "write" ],
+				"network": [ "reload", "restart" ],
+				"network.interface.*": [ "up", "down", "renew" ]
+			}
+		}
+	}
+}

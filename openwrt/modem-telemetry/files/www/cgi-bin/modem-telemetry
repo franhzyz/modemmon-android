@@ -1,0 +1,228 @@
+#!/bin/sh
+# CGI wrapper for the modem telemetry collector.
+#
+# Query string: ?id=<device_id> selects a modem (see "ubus call medvemodem
+# devices"); without it the collector prefers a modem whose session is up.
+#
+# One shared snapshot per modem, refreshed in the background:
+#   * no snapshot yet      -> collect synchronously (first request only)
+#   * snapshot younger     -> serve it
+#   * snapshot older       -> serve it at once and start a refresh
+# A mkdir lock guarantees exactly one collector run per modem at a time, so two
+# phones or two browser tabs never double the modem load.
+
+# --- modem selection ------------------------------------------------------
+case "$QUERY_STRING" in
+	*id=*)
+		MODEM_ID=${QUERY_STRING#*id=}
+		MODEM_ID=${MODEM_ID%%&*}
+		# %2F, %40, %3A and %2E appear when the client encodes the id.
+		MODEM_ID=$(printf '%s' "$MODEM_ID" |
+			sed 's/%2[Ff]/\//g; s/%40/@/g; s/%3[Aa]/:/g; s/%2[Ee]/./g')
+		export MODEM_ID
+		;;
+esac
+
+if command -v uci >/dev/null 2>&1; then
+	uci_snapttl=$(uci get modem-telemetry.main.snapshot_ttl 2>/dev/null)
+	uci_token=$(uci get modem-telemetry.main.token 2>/dev/null)
+fi
+
+# --- read token: required -------------------------------------------------
+# Every request must carry modem-telemetry.main.token in the Authorization
+# header ("Bearer <token>"; uhttpd passes it to the script as HTTP_AUTHORIZATION
+# and does not export arbitrary headers such as X-Auth-Token) or as ?token= in
+# the query string. No token configured means the endpoint is closed: the modem
+# data is not served to the whole LAN anonymously. Create one:
+#   uci set modem-telemetry.main.token="$(tr -dc a-f0-9 </dev/urandom | head -c 32)"
+#   uci commit modem-telemetry
+# The ModemMon app does the same from its administrator card and stores the
+# token in the profile.
+AUTH_TOKEN="${AUTH_TOKEN:-${uci_token:-}}"
+if [ -z "$AUTH_TOKEN" ]; then
+	printf 'Status: 401 Unauthorized\r\n'
+	printf 'Content-Type: application/json\r\n'
+	printf 'Cache-Control: no-store\r\n'
+	printf '\r\n'
+	printf '{"schema_version":2,"online":false,"error":"token_not_configured"}\n'
+	exit 0
+fi
+req_token=""
+case "$QUERY_STRING" in
+	*token=*)
+		req_token=${QUERY_STRING#*token=}
+		req_token=${req_token%%&*}
+		;;
+esac
+auth="${HTTP_AUTHORIZATION:-}"
+case "$auth" in
+	"") [ -n "${HTTP_X_AUTH_TOKEN:-}" ] && req_token="$HTTP_X_AUTH_TOKEN" ;;
+	*\ *) req_token=${auth#* } ;;
+	*) req_token="$auth" ;;
+esac
+if [ "$req_token" != "$AUTH_TOKEN" ]; then
+	printf 'Status: 401 Unauthorized\r\n'
+	printf 'Content-Type: application/json\r\n'
+	printf 'Cache-Control: no-store\r\n'
+	printf '\r\n'
+	printf '{"schema_version":2,"online":false,"error":"unauthorized"}\n'
+	exit 0
+fi
+
+SNAPSHOT_BASE="${SNAPSHOT:-/tmp/modem-telemetry.snapshot}"
+SNAPSHOT_TTL="${SNAPSHOT_TTL:-${uci_snapttl:-3}}"
+COLLECTOR="${COLLECTOR:-/usr/bin/modem-telemetry.sh}"
+
+# --- ?list : modems known to the engine -----------------------------------
+# Cheap read-only listing for a modem picker. It never runs the collector, so
+# it costs one ubus call and does not touch the modem. Clients then pass the
+# returned id to ?id=<device_id> to get that modem's full snapshot.
+list_requested=false
+case "&$QUERY_STRING&" in
+*"&list="*|*"&list&"*) list_requested=true ;;
+esac
+if [ "$list_requested" = true ]; then
+	printf 'Content-Type: application/json\r\n'
+	printf 'Cache-Control: no-store\r\n'
+	printf '\r\n'
+	if ! command -v ubus >/dev/null 2>&1 || ! command -v jsonfilter >/dev/null 2>&1; then
+		printf '{"schema_version":2,"error":"no_engine","devices":[]}\n'
+		exit 0
+	fi
+	list_raw=$(ubus call medvemodem devices 2>/dev/null)
+	if [ -z "$list_raw" ]; then
+		printf '{"schema_version":2,"error":"engine_unavailable","devices":[]}\n'
+		exit 0
+	fi
+	list_file="/tmp/modem-telemetry.list.$$"
+	printf '%s' "$list_raw" > "$list_file" 2>/dev/null
+
+	list_json_str() {
+		printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\n'
+	}
+	list_json_num() {
+		case "$1" in
+		''|*[!0-9.eE+-]*) printf 'null' ;;
+		*) printf '%s' "$1" ;;
+		esac
+	}
+
+	list_count=$(jsonfilter -i "$list_file" -e '@.devices[*].device_id' 2>/dev/null | wc -l)
+	list_index=0
+	list_out=""
+	# The collector's own choice, so a client can highlight it. Same rule as
+	# select_device(): a connected modem that reports telemetry wins.
+	default_id=""
+	while [ "$list_index" -lt "$list_count" ]; do
+		d_id=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].device_id" 2>/dev/null)
+		d_present=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].present" 2>/dev/null)
+		d_state=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].session.state" 2>/dev/null)
+		d_sig=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].modemmanager.signal.lte.rsrp" 2>/dev/null)
+		[ -n "$d_sig" ] || d_sig=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].modemmanager.signal[\"5g\"].rsrp" 2>/dev/null)
+		[ "$d_present" = "true" ] || { list_index=$((list_index + 1)); continue; }
+		if [ -n "$d_sig" ] && [ "$d_state" = "connected" ]; then
+			default_id=$d_id
+			break
+		fi
+		if [ -z "$default_id" ] && [ -n "$d_sig" ]; then
+			default_id=$d_id
+		fi
+		list_index=$((list_index + 1))
+	done
+
+	list_index=0
+	while [ "$list_index" -lt "$list_count" ]; do
+		l_id=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].device_id" 2>/dev/null)
+		l_present=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].present" 2>/dev/null)
+		l_state=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].session.state" 2>/dev/null)
+		l_operator=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].modemmanager.operator" 2>/dev/null)
+		l_model=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].modemmanager.model" 2>/dev/null)
+		l_rsrp=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].modemmanager.signal.lte.rsrp" 2>/dev/null)
+		if [ -z "$l_rsrp" ]; then
+			l_rsrp=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].modemmanager.signal[\"5g\"].rsrp" 2>/dev/null)
+		fi
+		l_owner=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].owner.control" 2>/dev/null)
+		l_net=$(jsonfilter -i "$list_file" -e "@.devices[$list_index].session.netifd.l3_device" 2>/dev/null)
+		[ -n "$l_id" ] || { list_index=$((list_index + 1)); continue; }
+		case "$l_present" in true) l_present_json=true ;; *) l_present_json=false ;; esac
+		case "$l_id" in
+			"$default_id") l_default_json=true ;;
+			*) l_default_json=false ;;
+		esac
+		[ -n "$list_out" ] && list_out="$list_out,"
+		list_out="$list_out{\"id\":\"$(list_json_str "$l_id")\",\"present\":$l_present_json,\"default\":$l_default_json,\"state\":\"$(list_json_str "$l_state")\",\"owner\":\"$(list_json_str "$l_owner")\",\"operator\":\"$(list_json_str "$l_operator")\",\"model\":\"$(list_json_str "$l_model")\",\"interface\":\"$(list_json_str "$l_net")\",\"rsrp\":$(list_json_num "$l_rsrp")}"
+		list_index=$((list_index + 1))
+	done
+	rm -f "$list_file" 2>/dev/null
+	printf '{"schema_version":2,"ts":%s,"devices":[%s]}\n' "$(date +%s)" "$list_out"
+	exit 0
+fi
+
+SNAPSHOT_SUFFIX=""
+if [ -n "$MODEM_ID" ]; then
+	SNAPSHOT_SUFFIX=".$(printf '%s' "$MODEM_ID" | tr -c 'A-Za-z0-9._-' '_')"
+fi
+SNAPSHOT="${SNAPSHOT_BASE}${SNAPSHOT_SUFFIX}"
+SNAPSHOT_LOCK="${SNAPSHOT}.lock"
+
+printf 'Content-Type: application/json\r\n'
+printf 'Cache-Control: no-store\r\n'
+# No Access-Control-Allow-Origin: the Android client is native and does not
+# need CORS. Browsers must not be able to read the endpoint cross-origin.
+printf '\r\n'
+
+if [ ! -x "$COLLECTOR" ]; then
+	printf '{"schema_version":2,"ts":%s,"online":false,"error":"collector_not_installed"}\n' "$(date +%s)"
+	exit 0
+fi
+
+collect_to_snapshot() {
+	"$COLLECTOR" > "${SNAPSHOT}.$$" 2>/dev/null &&
+		mv "${SNAPSHOT}.$$" "$SNAPSHOT" 2>/dev/null ||
+		rm -f "${SNAPSHOT}.$$"
+}
+
+snapshot_age() {
+	[ -s "$SNAPSHOT" ] || { printf 'none'; return; }
+	modified=$(date -r "$SNAPSHOT" +%s 2>/dev/null)
+	case "$modified" in
+		''|*[!0-9]*) modified=$(stat -c %Y "$SNAPSHOT" 2>/dev/null) ;;
+	esac
+	case "$modified" in
+		''|*[!0-9]*) printf 'none'; return ;;
+	esac
+	printf '%s' "$(($(date +%s) - modified))"
+}
+
+age=$(snapshot_age)
+
+if [ "$age" = "none" ]; then
+	# First request for this modem: nothing to serve yet, wait for the result.
+	if mkdir "$SNAPSHOT_LOCK" 2>/dev/null; then
+		collect_to_snapshot
+		rmdir "$SNAPSHOT_LOCK" 2>/dev/null
+	else
+		waited=0
+		while [ "$waited" -lt 30 ]; do
+			[ -s "$SNAPSHOT" ] && break
+			sleep 0.1 2>/dev/null || sleep 1
+			waited=$((waited + 1))
+		done
+	fi
+elif [ "$age" -gt "$SNAPSHOT_TTL" ]; then
+	# Stale: answer immediately and refresh in the background.
+	if mkdir "$SNAPSHOT_LOCK" 2>/dev/null; then
+		(
+			trap 'rmdir "$SNAPSHOT_LOCK" 2>/dev/null' EXIT
+			collect_to_snapshot
+			rmdir "$SNAPSHOT_LOCK" 2>/dev/null
+			trap - EXIT
+		) </dev/null >/dev/null 2>&1 &
+	fi
+fi
+
+if [ -s "$SNAPSHOT" ]; then
+	cat "$SNAPSHOT"
+else
+	printf '{"schema_version":2,"ts":%s,"online":false,"error":"collector_timeout"}\n' "$(date +%s)"
+fi

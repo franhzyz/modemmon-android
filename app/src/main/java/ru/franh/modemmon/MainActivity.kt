@@ -2,7 +2,10 @@ package ru.franh.modemmon
 
 import ru.franh.modemmon.util.L10n
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
@@ -12,6 +15,9 @@ import android.os.Vibrator
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,6 +47,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -51,18 +58,25 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import ru.franh.modemmon.ui.ADMIN_SCREENS
+import ru.franh.modemmon.ui.APP_MODE_ALIAS
+import ru.franh.modemmon.ui.AdminLockScreen
 import ru.franh.modemmon.ui.AppDrawer
 import ru.franh.modemmon.ui.AtScreen
 import ru.franh.modemmon.ui.BackupScreen
+import ru.franh.modemmon.ui.MissingRightsBanner
 import ru.franh.modemmon.ui.BandsScreen
 import ru.franh.modemmon.ui.CellScreen
 import ru.franh.modemmon.ui.WolScreen
@@ -95,6 +109,7 @@ import ru.franh.modemmon.ui.UssdScreen
 import ru.franh.modemmon.ui.VpnScreen
 import ru.franh.modemmon.ui.WifiScreen
 import ru.franh.modemmon.ui.navItem
+import ru.franh.modemmon.ui.needsAdmin
 import ru.franh.modemmon.ui.theme.Accent
 import ru.franh.modemmon.ui.theme.Bg
 import ru.franh.modemmon.ui.theme.ModemMonTheme
@@ -105,13 +120,75 @@ import ru.franh.modemmon.util.Metric
 import ru.franh.modemmon.util.SignalEval
 import ru.franh.modemmon.vm.ModemViewModel
 
+/**
+ * Параметры запуска отладочной сборки: экран, вкладка и вход для проверки вёрстки с ПК.
+ * В release ничего не читается: [capture] работает только для отлаживаемого приложения.
+ */
+object DebugLaunch {
+    var screen: String? = null
+    var tab: Int = 0
+    var baseUrl: String? = null
+    var user: String? = null
+    var password: String? = null
+
+    /** Масштаб плотности меньше 1 — чтобы снять с ПК длинный экран целиком (MIUI запрещает скролл из adb). */
+    var scale: Float = 1f
+
+    /** Открыть QR-сканер на экране входа; [qr] — подставить готовый код, как будто он отсканирован. */
+    var scan: Boolean = false
+    var qr: String? = null
+
+    fun capture(activity: Activity, intent: Intent?) {
+        if ((activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        screen = intent?.getStringExtra("screen")
+        tab = intent?.getIntExtra("tab", 0) ?: 0
+        baseUrl = intent?.getStringExtra("url")
+        user = intent?.getStringExtra("user")
+        password = intent?.getStringExtra("pass")
+        scale = intent?.getFloatExtra("scale", 1f)?.coerceIn(0.4f, 1f) ?: 1f
+        scan = intent?.getBooleanExtra("scan", false) ?: false
+        qr = intent?.getStringExtra("qr")
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DebugLaunch.capture(this, intent)
+        // Отладочная сборка с параметрами запуска: включить экран и показать поверх блокировки
+        // (MIUI не даёт разбудить экран и нажать «Разрешить» из adb — проверка вёрстки с ПК).
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            android.os.Build.VERSION.SDK_INT >= 27 &&
+            (DebugLaunch.screen != null || DebugLaunch.scan || DebugLaunch.qr != null)
+        ) {
+            setTurnScreenOn(true)
+            setShowWhenLocked(true)
+        }
+        // Самопроверка есть только в отладочной сборке (src/debug); release работает как обычно.
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            intent?.getStringExtra("selftest") != null
+        ) {
+            val ran = try {
+                // Kotlin object: метод экземплярный — берём INSTANCE
+                val cls = Class.forName("ru.franh.modemmon.debug.SelfTest")
+                cls.getMethod("run", Context::class.java, Intent::class.java)
+                    .invoke(cls.getField("INSTANCE").get(null), this, intent)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            if (ran) return
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContent {
-            ModemMonTheme {
-                App()
+            // отладочная сборка: плотность из --ef scale (в release всегда 1)
+            val real = LocalDensity.current
+            val s = DebugLaunch.scale
+            val density = if (s != 1f) Density(real.density * s, real.fontScale * s) else real
+            CompositionLocalProvider(LocalDensity provides density) {
+                ModemMonTheme {
+                    App()
+                }
             }
         }
     }
@@ -129,7 +206,9 @@ private fun tabs() = listOf(
 
 @Composable
 private fun LegacyTabs(state: ru.franh.modemmon.vm.UiState, vm: ModemViewModel, now: Long) {
-    var tab by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    var tab by remember { androidx.compose.runtime.mutableIntStateOf(DebugLaunch.tab.coerceIn(0, 2)) }
+    // Быстрый опрос движка (aim), пока экран монитора на переднем плане и включён звук или вибрация
+    AimLease(vm, active = state.ubus.connected && (state.settings.sound || state.settings.vibrate))
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f)) {
             when (tab) {
@@ -156,16 +235,58 @@ private fun LegacyTabs(state: ru.franh.modemmon.vm.UiState, vm: ModemViewModel, 
             }
         }
     }
+}
+
+/**
+ * Аренда быстрого опроса живёт, пока экран монитора виден (STARTED) и включён
+ * звук/вибрация. Уходит в фон или закрывается — аренда снимается, движок возвращается
+ * к обычному темпу; без продления она гаснет и сама.
+ */
+@Composable
+private fun AimLease(vm: ModemViewModel, active: Boolean) {
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner, active) {
+        var on = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> if (active) {
+                    vm.setAimActive(true)
+                    on = true
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    vm.setAimActive(false)
+                    on = false
+                }
+                else -> Unit
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        if (active && owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            vm.setAimActive(true)
+            on = true
+        }
+        onDispose {
+            owner.lifecycle.removeObserver(observer)
+            if (on) vm.setAimActive(false)
+        }
+    }
 }@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun App() {
     val vm: ModemViewModel = viewModel()
     val state by vm.state.collectAsStateWithLifecycle()
-    var current by remember { mutableStateOf("app") }
+    var current by remember { mutableStateOf(DebugLaunch.screen ?: "app") }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
 
+    // Отладочная сборка: вход параметрами запуска (см. DebugLaunch), в release поля пусты
+    LaunchedEffect(Unit) {
+        val u = DebugLaunch.user ?: return@LaunchedEffect
+        val p = DebugLaunch.password ?: return@LaunchedEffect
+        DebugLaunch.password = null
+        vm.login(DebugLaunch.baseUrl ?: "http://192.168.2.1", u, p, remember = false, silent = true)
+    }
     LaunchedEffect(Unit) {
         while (isActive) {
             now = System.currentTimeMillis()
@@ -236,7 +357,12 @@ private fun App() {
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            AppDrawer(current, hidden = state.menu.hidden) { id ->
+            AppDrawer(
+                current,
+                hidden = state.menu.hidden,
+                // под входом приложения разделы администратора помечены и открываются заглушкой
+                locked = if (state.access.admin) emptySet() else ADMIN_SCREENS
+            ) { id ->
                 current = id
                 scope.launch { drawerState.close() }
             }
@@ -245,7 +371,11 @@ private fun App() {
         Scaffold(
             containerColor = Bg,
             bottomBar = {
+                // Под входом приложения в нижней панели вместо разделов администратора — экраны модема
+                val admin = state.access.admin
                 val slots = state.menu.bottom.filter { it.isNotBlank() }
+                    .map { id -> if (admin) id else APP_MODE_ALIAS[id] ?: id }
+                    .distinct()
                 // На экране «app» своя нижняя панель (Монитор/Сота/Трафик) — не дублируем.
                 if (slots.isNotEmpty() && current != "app") {
                     NavigationBar(containerColor = Surface, tonalElevation = 0.dp) {
@@ -303,78 +433,83 @@ private fun App() {
                 )
             }
         ) { padding ->
-            Box(
+            Column(
                 Modifier
                     .fillMaxSize()
                     .padding(padding)
             ) {
-                when (current) {
-                    "app" -> LegacyTabs(state, vm, now)
-                    "cell" -> CellScreen(state)
+                if (needsAdmin(current) && state.access.admin && !state.access.shell) MissingRightsBanner()
+                Box(Modifier.weight(1f)) {
+                    if (needsAdmin(current) && !state.access.admin) {
+                        AdminLockScreen { current = "settings" }
+                    } else when (current) {
+                        "app" -> LegacyTabs(state, vm, now)
+                        "cell" -> CellScreen(state)
 
-                    "overview" -> OverviewScreen(state, vm)
-                    "routes" -> ExecScreen(
-                        state, vm, L10n.s("Маршруты", "Routes"), "/sbin/ip", listOf("route", "show"),
-                        L10n.s("Таблица маршрутизации ядра", "Kernel routing table")
-                    )
-                    "statusfw" -> ExecScreen(
-                        state, vm, L10n.s("Firewall (статус)", "Firewall (status)"), "/sbin/fw4", listOf("print"),
-                        L10n.s("Действующие правила nftables", "Active nftables rules")
-                    )
-                    "channels" -> ChannelsScreen(state, vm)
-                    "wol" -> WolScreen(state, vm)
-                    "menucfg" -> MenuConfigScreen(state, vm)
-                    "awg" -> VpnScreen(state, vm, "awg", "AmneziaWG")
-                    "wg" -> VpnScreen(state, vm, "wg", "WireGuard")
-                    "log" -> LogScreen(state, vm)
-                    "procs" -> ProcessesScreen(state, vm)
+                        "overview" -> OverviewScreen(state, vm)
+                        "routes" -> ExecScreen(
+                            state, vm, L10n.s("Маршруты", "Routes"), "/sbin/ip", listOf("route", "show"),
+                            L10n.s("Таблица маршрутизации ядра", "Kernel routing table")
+                        )
+                        "statusfw" -> ExecScreen(
+                            state, vm, L10n.s("Firewall (статус)", "Firewall (status)"), "/sbin/fw4", listOf("print"),
+                            L10n.s("Действующие правила nftables", "Active nftables rules")
+                        )
+                        "channels" -> ChannelsScreen(state, vm)
+                        "wol" -> WolScreen(state, vm)
+                        "menucfg" -> MenuConfigScreen(state, vm)
+                        "awg" -> VpnScreen(state, vm, "awg", "AmneziaWG")
+                        "wg" -> VpnScreen(state, vm, "wg", "WireGuard")
+                        "log" -> LogScreen(state, vm)
+                        "procs" -> ProcessesScreen(state, vm)
 
-                    "system" -> ConfigScreen(state, vm, "system", L10n.s("Система", "System"))
-                    "term" -> TermScreen(state, vm)
-                    "cron" -> CrontabScreen(state, vm)
-                    "leds" -> LedsScreen(state, vm)
-                    "cpu" -> CpuScreen(state, vm)
-                    "backup" -> BackupScreen(state, vm)
-                    "reboot" -> RebootScreen(state, vm)
+                        "system" -> ConfigScreen(state, vm, "system", L10n.s("Система", "System"))
+                        "term" -> TermScreen(state, vm)
+                        "cron" -> CrontabScreen(state, vm)
+                        "leds" -> LedsScreen(state, vm)
+                        "cpu" -> CpuScreen(state, vm)
+                        "backup" -> BackupScreen(state, vm)
+                        "reboot" -> RebootScreen(state, vm)
 
-                    "modem" -> ModemDevicesScreen(state, vm)
-                    "bands" -> BandsScreen(state, vm)
-                    "at" -> AtScreen(state, vm)
-                    "sms" -> SmsScreen(state, vm)
-                    "ussd" -> UssdScreen(state, vm)
-                    "modemcfg" -> ConfigScreen(state, vm, "medvemodem", L10n.s("Настройки MedveModem", "MedveModem settings"))
+                        "modem" -> ModemDevicesScreen(state, vm)
+                        "bands" -> BandsScreen(state, vm)
+                        "at" -> AtScreen(state, vm)
+                        "sms" -> SmsScreen(state, vm)
+                        "ussd" -> UssdScreen(state, vm)
+                        "modemcfg" -> ConfigScreen(state, vm, "medvemodem", L10n.s("Настройки MedveModem", "MedveModem settings"))
 
-                    "ifaces" -> IfacesScreen(state, vm) { name -> current = "ifaceedit:$name" }
-                    "wifi" -> WifiScreen(state, vm)
-                    "nroutes" -> RoutesScreen(state, vm)
-                    "clients" -> ClientsScreen(state, vm)
-                    "dns" -> ConfigScreen(state, vm, "dhcp", L10n.s("DHCP и DNS", "DHCP & DNS"))
-                    "ping" -> PingScreen(state, vm)
-                    "nfw" -> ConfigScreen(state, vm, "firewall", "Firewall")
+                        "ifaces" -> IfacesScreen(state, vm) { name -> current = "ifaceedit:$name" }
+                        "wifi" -> WifiScreen(state, vm)
+                        "nroutes" -> RoutesScreen(state, vm)
+                        "clients" -> ClientsScreen(state, vm)
+                        "dns" -> ConfigScreen(state, vm, "dhcp", L10n.s("DHCP и DNS", "DHCP & DNS"))
+                        "ping" -> PingScreen(state, vm)
+                        "nfw" -> ConfigScreen(state, vm, "firewall", "Firewall")
 
-                    "forkop" -> ForkopScreen(state, vm)
-                    "travelmate" -> ConfigScreen(
-                        state, vm, "travelmate", "Travelmate",
-                        onlySection = "global", service = "travelmate"
-                    )
+                        "forkop" -> ForkopScreen(state, vm)
+                        "travelmate" -> ConfigScreen(
+                            state, vm, "travelmate", "Travelmate",
+                            onlySection = "global", service = "travelmate"
+                        )
 
-                    else -> when {
-                        current.startsWith("ifaceedit:") -> {
-                            val name = current.removePrefix("ifaceedit:")
-                            IfaceEditScreen(
-                                state, vm, name,
-                                onRaw = { current = "ifacecfg:$name" },
-                                onBack = { current = "ifaces" }
-                            )
+                        else -> when {
+                            current.startsWith("ifaceedit:") -> {
+                                val name = current.removePrefix("ifaceedit:")
+                                IfaceEditScreen(
+                                    state, vm, name,
+                                    onRaw = { current = "ifacecfg:$name" },
+                                    onBack = { current = "ifaces" }
+                                )
+                            }
+                            current.startsWith("ifacecfg:") -> {
+                                val name = current.removePrefix("ifacecfg:")
+                                ConfigScreen(
+                                    state, vm, "network", L10n.s("Интерфейс $name", "Interface $name"),
+                                    onlySection = name
+                                )
+                            }
+                            else -> SettingsScreen(state, vm)
                         }
-                        current.startsWith("ifacecfg:") -> {
-                            val name = current.removePrefix("ifacecfg:")
-                            ConfigScreen(
-                                state, vm, "network", L10n.s("Интерфейс $name", "Interface $name"),
-                                onlySection = name
-                            )
-                        }
-                        else -> SettingsScreen(state, vm)
                     }
                 }
             }

@@ -571,11 +571,6 @@ private fun FileEditor(state: UiState, vm: ModemViewModel) {
             TextButton(onClick = { vm.closeFileEdit() }) {
                 Text("Закрыть", color = Muted)
             }
-            if (fe.aclDenied) {
-                TextButton(onClick = { vm.fixFileAcl() }, enabled = !fe.saving) {
-                    Text("Исправить ACL", color = Warn)
-                }
-            }
         }
 
         // Подсказка про применение конфигов

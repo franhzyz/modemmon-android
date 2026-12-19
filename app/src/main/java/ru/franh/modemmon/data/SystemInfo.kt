@@ -11,24 +11,44 @@ object SystemInfo {
 
     fun packages(baseUrl: String, token: String): Pair<List<Pair<String, String>>, String?> {
         val reply = Ubus.call(baseUrl, token, "rpc-sys", "packagelist", JSONObject(), 20_000)
-        if (!reply.ok) return emptyList<Pair<String, String>>() to reply.error
-        val obj = reply.data?.optJSONObject("packages")
-            ?: return emptyList<Pair<String, String>>() to "Нет списка пакетов"
-        val list = obj.keys().asSequence()
-            .map { it to obj.optString(it) }
-            .sortedBy { it.first }
-            .toList()
-        return list to null
+        if (reply.ok) {
+            val obj = reply.data?.optJSONObject("packages")
+                ?: return emptyList<Pair<String, String>>() to "Нет списка пакетов"
+            val list = obj.keys().asSequence()
+                .map { it to obj.optString(it) }
+                .sortedBy { it.first }
+                .toList()
+            return list to null
+        }
+        // На apk-системах объекта rpc-sys нет — список спрашиваем у самого apk
+        val (out, err) = exec(baseUrl, token, "/usr/bin/apk", listOf("list", "--installed"), 20_000)
+        if (out == null) return emptyList<Pair<String, String>>() to (err ?: reply.error)
+        // строка вида «name-version arch {origin} (license) [installed]»; версия начинается с цифры
+        val line = Regex("^(.+?)-(\\d\\S*)\\s")
+        val list = out.lineSequence().mapNotNull { l ->
+            line.find(l.trim())?.let { m -> m.groupValues[1] to m.groupValues[2] }
+        }.sortedBy { it.first }.toList()
+        return list to if (list.isEmpty()) "Список пакетов пуст" else null
     }
 
-    /** Службы автозапуска: имя, включена, порядок. */
+    /** Службы автозапуска: имя, включена, порядок запуска. */
     fun services(baseUrl: String, token: String): Pair<List<Triple<String, Boolean, Int>>, String?> {
         val reply = Ubus.call(baseUrl, token, "luci", "getInitList", JSONObject(), 15_000)
-        if (!reply.ok) return emptyList<Triple<String, Boolean, Int>>() to reply.error
-        val d = reply.data ?: return emptyList<Triple<String, Boolean, Int>>() to "Пустой ответ"
+        if (reply.ok) {
+            val d = reply.data ?: return emptyList<Triple<String, Boolean, Int>>() to "Пустой ответ"
+            val list = d.keys().asSequence().map { name ->
+                val o = d.optJSONObject(name)
+                Triple(name, o?.optBoolean("enabled") ?: false, o?.optInt("index") ?: 0)
+            }.sortedBy { it.third }.toList()
+            return list to null
+        }
+        // Свежий LuCI убрал getInitList — те же службы от объекта rc
+        val rc = Ubus.call(baseUrl, token, "rc", "list", JSONObject(), 15_000)
+        if (!rc.ok) return emptyList<Triple<String, Boolean, Int>>() to rc.error
+        val d = rc.data ?: return emptyList<Triple<String, Boolean, Int>>() to "Пустой ответ"
         val list = d.keys().asSequence().map { name ->
             val o = d.optJSONObject(name)
-            Triple(name, o?.optBoolean("enabled") ?: false, o?.optInt("index") ?: 0)
+            Triple(name, o?.optBoolean("enabled") ?: false, o?.optInt("start") ?: 0)
         }.sortedBy { it.third }.toList()
         return list to null
     }
@@ -64,6 +84,17 @@ object SystemInfo {
             .put("data", data)
             .put("append", false)
             .put("base64", false)
+        val reply = Ubus.call(baseUrl, token, "file", "write", args, 15_000)
+        return if (reply.ok) null else reply.error
+    }
+
+    /** Записать файл из base64: декодирует сам rpcd (утилиты base64 на роутере может не быть). */
+    fun writeFileB64(baseUrl: String, token: String, path: String, dataB64: String): String? {
+        val args = JSONObject()
+            .put("path", path)
+            .put("data", dataB64)
+            .put("append", false)
+            .put("base64", true)
         val reply = Ubus.call(baseUrl, token, "file", "write", args, 15_000)
         return if (reply.ok) null else reply.error
     }
@@ -246,12 +277,13 @@ object SystemInfo {
 
     /** Создать архив конфигурации: sysupgrade -b /tmp/<name>. */
     fun createBackup(baseUrl: String, token: String, name: String): String? {
-        val (out, err) = exec(
+        val r = execFull(
             baseUrl, token, "/sbin/sysupgrade", listOf("-b", "/tmp/$name"), 60_000
         )
-        if (err != null) return err
-        if (out.isNullOrBlank()) return null
-        return null
+        if (!r.ok) return r.error
+        // sysupgrade пишет прогресс в stderr — неудача только по коду выхода
+        val code = r.code ?: 0
+        return if (code == 0) null else (r.stderr?.trim()?.ifBlank { null } ?: "sysupgrade: код $code")
     }
 
     /** Сведения о железе и прошивке. */
@@ -263,7 +295,10 @@ object SystemInfo {
 
     /** Перезагрузка роутера. Опасное действие — подтверждается в UI. */
     fun reboot(baseUrl: String, token: String): String? {
-        val reply = Ubus.call(baseUrl, token, "rpc-sys", "reboot", JSONObject(), 10_000)
-        return if (reply.ok) null else reply.error
+        // На apk-системах объекта rpc-sys нет — перезагружает system; rpc-sys — для старых (opkg)
+        val reply = Ubus.call(baseUrl, token, "system", "reboot", JSONObject(), 10_000)
+        if (reply.ok) return null
+        val legacy = Ubus.call(baseUrl, token, "rpc-sys", "reboot", JSONObject(), 10_000)
+        return if (legacy.ok) null else (reply.error ?: legacy.error)
     }
 }

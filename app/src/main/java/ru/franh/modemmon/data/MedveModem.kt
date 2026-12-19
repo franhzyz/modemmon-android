@@ -18,9 +18,22 @@ object MedveModem {
         val iface: String?,
         val ok: Boolean,
         val reason: String?,
-        val ttyPorts: List<String>
+        val ttyPorts: List<String>,
+        /** Модем воткнут; false — карточка серая, действий нет. */
+        val present: Boolean = true,
+        /** Приостановлен владельцем: движок просит не предлагать никаких действий. */
+        val frozen: Boolean = false,
+        /** Сетевое устройство модема (wwan0, usb0…) — для теста скорости. */
+        val netdev: String? = null,
+        /** Движок умеет AT / SMS на этом модеме (capabilities записи device). */
+        val atOk: Boolean = true,
+        val smsOk: Boolean = true,
+        val label: String = ""
     ) {
-        val title: String get() = product.ifBlank { vidpid.ifBlank { id } }
+        val title: String get() = label.ifBlank { product.ifBlank { vidpid.ifBlank { id } } }
+
+        /** С модемом можно что-то делать. */
+        val actionable: Boolean get() = present && !frozen
     }
 
     /** Ответ на AT-команду. */
@@ -71,6 +84,7 @@ object MedveModem {
             val diag = o.optJSONObject("diagnosis")
             val session = o.optJSONObject("session")
             val tty = o.optJSONObject("ports")?.optJSONArray("tty")
+            val caps = o.optJSONObject("capabilities")
             Device(
                 id = id,
                 product = o.optString("product"),
@@ -79,11 +93,54 @@ object MedveModem {
                 ok = diag?.optBoolean("ok") ?: false,
                 reason = diag?.optString("reason")?.ifBlank { null },
                 ttyPorts = if (tty == null) emptyList() else
-                    (0 until tty.length()).map { tty.optString(it) }.filter { it.isNotBlank() }
+                    (0 until tty.length()).map { tty.optString(it) }.filter { it.isNotBlank() },
+                present = o.optBoolean("present", true),
+                frozen = o.optBoolean("frozen", false),
+                netdev = session?.optJSONObject("netifd")?.optString("l3_device")?.ifBlank { null }
+                    ?: o.optJSONObject("uplink")?.optString("device")?.ifBlank { null },
+                atOk = caps?.optJSONObject("at")?.optBoolean("ok", true) ?: true,
+                smsOk = caps?.optJSONObject("sms")?.optBoolean("ok", true) ?: true,
+                label = o.optString("name").ifBlank {
+                    o.optJSONObject("modemmanager")?.optString("model").orEmpty()
+                }
             )
         }
         return list to null
     }
+
+    /**
+     * Подключить или отключить модем — только его интерфейс, без перезапуска сети
+     * (вместо правки метрик и network reload). null — успех.
+     */
+    fun connect(baseUrl: String, token: String, deviceId: String, up: Boolean): String? {
+        val args = JSONObject()
+            .put("id", deviceId)
+            .put("up", up)
+            .put("who", "ModemMon")
+        val reply = Ubus.call(baseUrl, token, "medvemodem", "connect", args, 40_000)
+        if (!reply.ok) return reply.error
+        val d = reply.data ?: return "Пустой ответ"
+        d.optString("refused").takeIf { it.isNotBlank() }?.let { return "Движок отказал: ${explain(it)}" }
+        if (d.optString("result") == "failed") {
+            return d.optString("reason").ifBlank { if (up) "Не удалось подключить" else "Не удалось отключить" }
+        }
+        return null
+    }
+
+    /**
+     * Быстрый опрос для юстировки антенны (аренда движка): action start / poll / stop.
+     * Пока аренда жива, движок читает антенны, агрегацию и RSRP/SINR этого модема раз в 3 с;
+     * без продления она гаснет сама через ttl_s.
+     */
+    fun aim(baseUrl: String, token: String, deviceId: String, action: String): Ubus.Reply {
+        val args = JSONObject().put("id", deviceId)
+        if (action != "poll") args.put("action", action)
+        if (action == "start") args.put("ttl_s", AIM_TTL_S)
+        return EngineSource.call(baseUrl, token, "aim", args)
+            ?: Ubus.Reply(null, "Этот вход не разрешает быстрый опрос", 6, denied = true)
+    }
+
+    const val AIM_TTL_S = 30
 
     fun atCommand(
         baseUrl: String,

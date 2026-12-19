@@ -161,29 +161,39 @@ MMEOF
 fi
 
 
-# --- CGI-восстановление: телеметрия-CGI для ModemMon (uhttpd) ---
-if [ -d /www/cgi-bin ] && [ -x /usr/bin/modem-telemetry.sh ]; then
+# --- CGI телеметрии: только если его нет -----------------------------------
+# Штатно CGI приходит пакетом modem-telemetry (закрыт токеном modem-telemetry.main.token).
+# Здесь — та же защита, чтобы скрипт не открывал телеметрию всему LAN.
+if [ -d /www/cgi-bin ] && [ -x /usr/bin/modem-telemetry.sh ] && [ ! -f /www/cgi-bin/modem-telemetry ]; then
     cat > /www/cgi-bin/modem-telemetry <<'CGIEOF'
 #!/bin/sh
 
-printf 'Content-Type: application/json
-'
-printf 'Cache-Control: no-store
-'
-printf 'Access-Control-Allow-Origin: *
-'
-printf '
-'
-
-if [ -x /usr/bin/modem-telemetry.sh ]; then
-    /usr/bin/modem-telemetry.sh
-else
-    printf '{"schema_version":2,"ts":%s,"online":false,"error":"collector_not_installed"}
-' "$(date +%s)"
+# Token from modem-telemetry.main.token: "Authorization: Bearer <token>" header
+# (uhttpd passes it as HTTP_AUTHORIZATION) or ?token=.
+uci_token=$(uci -q get modem-telemetry.main.token 2>/dev/null)
+req_token=""
+case "$QUERY_STRING" in *token=*) req_token=${QUERY_STRING#*token=}; req_token=${req_token%%&*} ;; esac
+case "${HTTP_AUTHORIZATION:-}" in
+    "") [ -n "$HTTP_X_AUTH_TOKEN" ] && req_token="$HTTP_X_AUTH_TOKEN" ;;
+    *\ *) req_token=${HTTP_AUTHORIZATION#* } ;;
+    *) req_token="$HTTP_AUTHORIZATION" ;;
+esac
+if [ -z "$uci_token" ] || [ "$req_token" != "$uci_token" ]; then
+    printf 'Status: 401 Unauthorized\r\n'
+    printf 'Content-Type: application/json\r\n'
+    printf 'Cache-Control: no-store\r\n'
+    printf '\r\n'
+    printf '{"schema_version":2,"online":false,"error":"unauthorized"}\n'
+    exit 0
 fi
+
+printf 'Content-Type: application/json\r\n'
+printf 'Cache-Control: no-store\r\n'
+printf '\r\n'
+/usr/bin/modem-telemetry.sh
 CGIEOF
-    chmod +x /www/cgi-bin/modem-telemetry
-    echo "CGI телеметрии восстановлен ✓"
+    chmod 755 /www/cgi-bin/modem-telemetry
+    echo "CGI телеметрии создан (закрыт токеном modem-telemetry.main.token) ✓"
 fi
 echo ""
 echo "Готово. Дальше: LuCI -> Сервисы -> medvemodem."

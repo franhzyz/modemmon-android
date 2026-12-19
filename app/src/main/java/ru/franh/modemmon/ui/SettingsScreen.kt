@@ -71,14 +71,16 @@ fun SettingsScreen(state: UiState, vm: ModemViewModel) {
     ) {
         Spacer(Modifier.height(10.dp))
 
-        CardBox {
-            SectionLabel("Источник данных")
-            Text(
-                "Адрес коллектора на роутере OpenWrt, который отдаёт JSON с параметрами модема.",
-                color = Muted,
-                fontSize = 12.sp,
-                lineHeight = 17.sp
-            )
+            CardBox {
+                SectionLabel("Источник данных")
+                Text(
+                    "Данные модема приложение читает из движка MedveModem по входу для приложения " +
+                        "(раздел «Вход в роутер» ниже) — без CGI и без root. Адрес и путь ниже — запасной " +
+                        "вариант: CGI телеметрии, закрытый токеном.",
+                    color = Muted,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = baseUrl,
@@ -193,10 +195,11 @@ fun SettingsScreen(state: UiState, vm: ModemViewModel) {
         CardBox {
             SectionLabel("Как это работает")
             Text(
-                "Приложение опрашивает JSON-эндпоинт на роутере. " +
-                    "Коллектор modem-telemetry.sh на OpenWrt читает ModemManager и QMI " +
-                    "и отдаёт совместимый контракт schema_version 1 или 2 через /cgi-bin/modem-telemetry.\n\n" +
-                    "Если отдельный параметр недоступен, сервер возвращает null, а приложение показывает прочерк.",
+                "Основной источник — движок MedveModem: приложение вызывает medvemodem device / cells / " +
+                    "signal_history через /ubus под отдельным входом medvemodem-app (карточка LuCI «Приложение " +
+                    "на телефоне»). Root не нужен, ничего на роутер не ставится.\n\n" +
+                    "Запасной источник — /cgi-bin/modem-telemetry с токеном (modem-telemetry.main.token): " +
+                    "анонимно CGI не читается. Если отдельный параметр недоступен, приложение показывает прочерк.",
                 color = Muted,
                 fontSize = 12.sp,
                 lineHeight = 18.sp

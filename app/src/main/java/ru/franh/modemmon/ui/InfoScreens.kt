@@ -313,6 +313,7 @@ private fun DeviceCard(snap: ModemSnapshot) {
         if (device.manufacturer.isNotBlank()) InfoRow("Производитель", device.manufacturer)
         InfoRow("Модель", device.model.ifBlank { "—" })
         InfoRow("Прошивка", device.firmware.ifBlank { "—" })
+        if (device.imeiMasked.isNotBlank()) InfoRow("IMEI", device.imeiMasked)
         if (device.hardwareRevision.isNotBlank()) InfoRow("Ревизия", device.hardwareRevision)
         if (device.carrierConfig.isNotBlank()) {
             InfoRow(

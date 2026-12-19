@@ -34,16 +34,9 @@ object Actions {
         return if (reply.ok) null else reply.error
     }
 
-    /**
-     * Смена метрики интерфейса (приоритет WAN) с последующим reload сети.
-     * Меньше метрика — выше приоритет.
-     */
-    fun setMetric(baseUrl: String, token: String, iface: String, metric: Int): String? {
-        val err = Ubus.uciSet(baseUrl, token, "network.$iface.metric", metric.toString())
-        if (err != null) return err.error
-        val reply = Ubus.call(baseUrl, token, "network", "reload", JSONObject(), 40_000)
-        return if (reply.ok) null else reply.error
-    }
+    // Смена метрики интерфейса с последующим network reload убрана: reload перезапускает всю
+    // сеть и Wi-Fi (на части плат Wi-Fi после него виснет). Модемы переключаются через движок —
+    // MedveModem.connect {id, up} трогает только интерфейс этого модема.
 
     /** Запуск apk с аргументами: add / del / update. */
     fun apk(baseUrl: String, token: String, args: List<String>): Pair<String?, String?> {

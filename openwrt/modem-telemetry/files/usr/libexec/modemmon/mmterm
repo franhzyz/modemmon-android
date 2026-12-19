@@ -1,6 +1,9 @@
 #!/bin/sh
-# mmterm v1 — бэкенд фронтендного терминала ModemMon.
-# Ставится приложением само (assets → /usr/bin/mmterm + chmod).
+# mmterm v2 — бэкенд фронтендного терминала ModemMon.
+# Приходит пакетом OpenWrt modem-telemetry; приложение само ничего на роутер не кладёт.
+# v2: команда передаётся файлом (start <файл>, его пишет приложение через ubus file write),
+#     а не base64 — утилиты base64 на роутере может не быть; задача запускается внутри
+#     под-оболочки, иначе rpcd держит вызов до таймаута, пока жива фоновая задача.
 # Сессия в /tmp/.mmterm: out (вывод), pid, off (смещение поллинга),
 # cwd (настоящая текущая папка), code (код выхода; файл есть = команда завершена).
 D=/tmp/.mmterm
@@ -24,12 +27,12 @@ stop_quiet() {
 start() {
 	init
 	stop_quiet
-	echo "$1" | base64 -d > "$D/cmd.sh" 2>/dev/null || { echo "start failed: base64"; return 1; }
+	[ -s "$1" ] || { echo "start failed: no script"; return 1; }
 	CWD=$(cat "$D/cwd" 2>/dev/null)
 	[ -n "$CWD" ] || CWD="/"
 	{
 		printf 'cd "%s" 2>/dev/null || cd /\n' "$CWD"
-		cat "$D/cmd.sh"
+		cat "$1"
 		printf '\n__mm_code=$?\n'
 		printf 'pwd > "%s/cwd.new" 2>/dev/null\n' "$D"
 		printf 'echo "$__mm_code" > "%s/code"\n' "$D"
@@ -37,8 +40,7 @@ start() {
 	rm -f "$D/out" "$D/code" "$D/off" "$D/cwd.new"
 	echo 0 > "$D/off"
 	: > "$D/out"
-	/bin/sh "$D/job.sh" > "$D/out" 2>&1 &
-	echo $! > "$D/pid"
+	( /bin/sh "$D/job.sh" > "$D/out" 2>&1 < /dev/null & echo $! > "$D/pid" )
 	echo "started $(cat "$D/pid")"
 }
 
@@ -75,7 +77,7 @@ poll() {
 stop() {
 	init
 	stop_quiet
-	rm -f "$D/out" "$D/off" "$D/code" "$D/job.sh" "$D/cmd.sh" "$D/cwd.new"
+	rm -f "$D/out" "$D/off" "$D/code" "$D/job.sh" "$D/cmd.sh" "$D/cmd.in" "$D/cwd.new"
 	echo "stopped"
 }
 
@@ -83,6 +85,6 @@ case "$1" in
 	start) start "$2" ;;
 	poll) poll ;;
 	stop) stop ;;
-	check) init; echo "ok v1" ;;
-	*) echo "usage: mmterm start <b64>|poll|stop|check"; exit 1 ;;
+	check) init; echo "ok v2" ;;
+	*) echo "usage: mmterm start <script-file>|poll|stop|check"; exit 1 ;;
 esac
