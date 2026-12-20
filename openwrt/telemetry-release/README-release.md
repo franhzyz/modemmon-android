@@ -35,7 +35,7 @@ Install (signed package — the release also carries the public key `modemmon-ap
 
 ```sh
 curl -o /etc/apk/keys/modemmon-apk-pub.pem <release-url>/modemmon-apk-pub.pem   # once per router
-apk add ./modem-telemetry-2.8.0-r1.apk
+apk add ./modem-telemetry-2.8.0-r2.apk
 ```
 
 A release built without the `APK_SIGN_KEY` secret has no public key and needs

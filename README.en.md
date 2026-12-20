@@ -86,7 +86,7 @@ Our `modem-telemetry` package (signed — the release also carries the public ke
 
 ```sh
 curl -o /etc/apk/keys/modemmon-apk-pub.pem <release-url>/modemmon-apk-pub.pem   # once per router
-apk add ./modem-telemetry-2.8.0-r1.apk
+apk add ./modem-telemetry-2.8.0-r2.apk
 ```
 
 A build without a key (until the `APK_SIGN_KEY` secret is set in the repository) is

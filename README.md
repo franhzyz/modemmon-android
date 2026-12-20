@@ -86,7 +86,7 @@ sh install-modemmon.sh
 
 ```sh
 curl -o /etc/apk/keys/modemmon-apk-pub.pem <url-релиза>/modemmon-apk-pub.pem   # один раз на роутер
-apk add ./modem-telemetry-2.8.0-r1.apk
+apk add ./modem-telemetry-2.8.0-r2.apk
 ```
 
 Сборка без ключа (пока в репозитории не задан секрет `APK_SIGN_KEY`) ставится как

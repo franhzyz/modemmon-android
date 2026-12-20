@@ -2,19 +2,21 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=modem-telemetry
 PKG_VERSION:=2.8.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_MAINTAINER:=franhzyz
 PKG_LICENSE:=MIT
-PKGARCH:=all
 
 include $(INCLUDE_DIR)/package.mk
 
+# PKGARCH:=all действует только внутри блока пакета (как у остальных noarch-пакетов OpenWrt):
+# снаружи его затирает Package/Default архитектурой сборки.
 define Package/modem-telemetry
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Modem telemetry for ModemMon: collector, token-protected CGI, admin ACL, mmterm
   URL:=https://github.com/franhzyz/modemmon-android
   DEPENDS:=+medvemodem
+  PKGARCH:=all
 endef
 
 define Package/modem-telemetry/description

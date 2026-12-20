@@ -69,9 +69,24 @@ jobs:
           name: modem-telemetry-apk
           path: out/
 
+      # Вместе с пакетом обновляются скрипт установки и описание релиза: старый
+      # install-modemmon.sh в релизе создавал CGI телеметрии без защиты токеном.
       - name: Upload to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           shopt -s nullglob
-          gh release upload v0.1.0-alpha out/*.apk out/*.pem --clobber --repo franhzyz/modemmon-android
+          gh release upload v0.1.0-alpha out/*.apk out/*.pem \
+            openwrt/install-modemmon.sh openwrt/telemetry-release/README-release.md \
+            --clobber --repo franhzyz/modemmon-android
+
+      # SHA256SUMS.txt — контрольные суммы файлов пакета в релизе; digest считает сам GitHub
+      - name: Refresh SHA256SUMS.txt in the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v0.1.0-alpha" \
+            --jq '.assets[] | select(.name | test("^(modem-telemetry|modemmon-apk-pub)")) | "\(.digest | sub("^sha256:"; "")) *\(.name)"' \
+            > out/SHA256SUMS.txt
+          cat out/SHA256SUMS.txt
+          gh release upload v0.1.0-alpha out/SHA256SUMS.txt --clobber --repo "${GITHUB_REPOSITORY}"
