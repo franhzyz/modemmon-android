@@ -170,8 +170,10 @@ object SelfTest {
             SystemInfo.exec(url, token, "/bin/sh", listOf("-c", "rm -f /tmp/mm-selftest.tar.gz"), 8_000)
 
             // терминал: mmterm v2 из пакета (команда файлом), затем упрощённый режим — оба как в runTerm
-            val b64 = java.util.Base64.getEncoder()
-                .encodeToString("echo term-ok; echo \"a b 'c' \$HOME\"\necho __DONE=\$?\n".toByteArray(Charsets.UTF_8))
+            val b64 = android.util.Base64.encodeToString(
+                "echo term-ok; echo \"a b 'c' \$HOME\"\necho __DONE=\$?\n".toByteArray(Charsets.UTF_8),
+                android.util.Base64.NO_WRAP
+            )
             val mm = SystemInfo.execFull(url, token, MMTERM, listOf("check"), 6_000)
             r.put("mmterm", mm.error ?: mm.stdout?.trim() ?: "")
             if (mm.stdout?.contains("ok v2") == true) {

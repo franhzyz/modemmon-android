@@ -18,7 +18,7 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.Base64
+import android.util.Base64
 import ru.franh.modemmon.data.Actions
 import ru.franh.modemmon.data.DemoSource
 import ru.franh.modemmon.data.EngineSource
@@ -1835,8 +1835,9 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
             if (useScript) {
                 // Основной путь: mmterm из пакета modem-telemetry ведёт сессию на роутере.
                 // Команда передаётся файлом (rpcd сам декодирует base64 — утилиты base64
-                // на роутере может не быть), папку сеанса создаёт check в ensureTermBackend
-                val b64 = Base64.getEncoder().encodeToString(cmd.toByteArray(Charsets.UTF_8))
+                // на роутере может не быть), папку сеанса создаёт check в ensureTermBackend.
+                // android.util.Base64 (NO_WRAP) — та же кодировка, что java.util.Base64, но есть и на Android 7 (minSdk 24)
+                val b64 = Base64.encodeToString(cmd.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                 val writeErr = withContext(Dispatchers.IO) {
                     SystemInfo.writeFileB64(base, token, "$MMTERM_DIR/cmd.in", b64)
                 }
@@ -1852,7 +1853,7 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
                 // Fallback без скрипта: команда уезжает на роутер в base64 (rpcd сам декодирует
                 // в /tmp/.mm_cmd), запускается в фоне, вывод пишется в /tmp/.mm_term_out
                 val script = cmd + "\necho __DONE=\$?\n"
-                val b64 = Base64.getEncoder().encodeToString(script.toByteArray(Charsets.UTF_8))
+                val b64 = Base64.encodeToString(script.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
                 val writeErr = withContext(Dispatchers.IO) {
                     SystemInfo.writeFileB64(base, token, "/tmp/.mm_cmd", b64)
                 }
