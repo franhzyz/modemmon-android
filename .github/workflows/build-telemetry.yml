@@ -6,6 +6,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # GITHUB_TOKEN: чтение репозитория + запись в релиз для шага «Upload to release»
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 

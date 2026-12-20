@@ -1,6 +1,6 @@
 {
 	"modemmon-admin": {
-		"description": "ModemMon: разделы администратора — терминал, файлы конфигурации, сеть и службы. Ставится только пакетом modem-telemetry по решению владельца роутера и действует только для полного входа (root); входу приложения (medvemodem-app) эти права не нужны",
+		"description": "ModemMon administrator mode: FULL administrator access, the equivalent of root (file exec /bin/sh, mmterm, /etc/init.d/*, sysupgrade, writes to /etc/config/*). Installed only by the modem-telemetry package at the router owner's decision and used only by the root login. It restricts nothing: isolation comes from the engine's own medvemodem-app login, which never gets this group",
 		"read": {
 			"file": {
 				"/proc/*": [ "read" ],

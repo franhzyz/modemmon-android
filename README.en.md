@@ -16,7 +16,9 @@ OpenWrt router (tested with Foxconn T99W175, Snapdragon X55, QMI, OrangePi Zero3
 - Signal monitor: SINR/RSRP/RSRQ/RSSI, graphs, peak signal
 - **Parking-sensor sound** (sound setting): while aiming the antenna, the beep
   gets faster the closer you get to the peak + vibration (enable in app options)
-- One-tap modem switching: primary ↔ backup channel
+- Channels: carry the traffic through the chosen modem in one tap (the higher-priority
+  modems are turned off and stay off), or turn a single modem on or off — through the
+  engine, with no metric changes and no network restart
 - Speed test (Yandex.Internetometer) from the router over the selected channel
 - Forkop: status, dashboard, section test, diagnostics, section/link editor
 - SMS · USSD · AT commands, cells/bands
@@ -50,14 +52,18 @@ The app **installs nothing on the router** — no ACLs, no scripts, no CGI.
   permission is requested on the first tap) — the code is filled in and the login starts;
   or paste/type the code. If the code carries a non-app login (e.g. root), the app does not
   sign in silently: it opens administrator mode with a separate confirmation. This login
-  gives the modem only: signal, cells, antennas, SMS, USSD, bands, channel switching
-  and the speed test; AT commands if the checkbox is ticked in LuCI. No shell, no
+  gives the modem only: signal, cells, antennas, SMS, USSD, bands, turning modems on
+  and off and the speed test; AT commands if the checkbox is ticked in LuCI. No shell, no
   files, no network restarts.
 - **Administrator mode (root)** is off by default and is enabled manually in the
   same place, with a warning. It is needed only for the administrator sections:
-  Terminal, Files, Network, Wi-Fi, Services. Command rights come from the
-  `modem-telemetry` package (rpcd group `modemmon-admin`); without it these
-  sections show a hint instead of data. The root password is not stored until you
+  Terminal, Files, Network, Wi-Fi, Services. **It is full administrator access, the
+  equivalent of root**: the rpcd group `modemmon-admin` from the `modem-telemetry`
+  package allows `file exec` on `/bin/sh`, `mmterm`, `/etc/init.d/*`, `sysupgrade` and
+  writes to `/etc/config/*` — it restricts nothing, it is what the administrator mode
+  runs on. Without the package these sections show a hint instead of data. Isolation
+  comes from the `medvemodem-app` login alone: signed in with it, the app gets neither a
+  shell nor files. The root password is not stored until you
   tick "Remember root password"; stored passwords and tokens are encrypted with an
   Android Keystore key and are excluded from backups.
 - Over `http://` the password travels in plain text — the app warns about it and

@@ -71,10 +71,10 @@ fun AdminLockScreen(onOpenLogin: () -> Unit) {
         Spacer(Modifier.height(8.dp))
         Text(
             L10n.s(
-                "Терминал, файлы, сеть, Wi-Fi, службы и прочее управление роутером работают только в режиме администратора — под входом root, который вы включаете сами.\n\n" +
-                    "Вход medvemodem-app даёт только модем: сигнал, соты, антенны, SMS, USSD, полосы, переключение каналов и тест скорости.",
-                "The terminal, files, network, Wi-Fi, services and other router management work in administrator mode only — under the root login you enable yourself.\n\n" +
-                    "The medvemodem-app login gives the modem only: signal, cells, antennas, SMS, USSD, bands, channel switching and the speed test."
+                "Терминал, файлы, сеть, Wi-Fi, службы и прочее управление роутером работают только в режиме администратора — это полный доступ к роутеру с правами root, который вы включаете сами.\n\n" +
+                    "Вход medvemodem-app даёт только модем: сигнал, соты, антенны, SMS, USSD, полосы, подключение и отключение модемов и тест скорости.",
+                "The terminal, files, network, Wi-Fi, services and other router management work in administrator mode only — it is full access to the router with root rights, which you enable yourself.\n\n" +
+                    "The medvemodem-app login gives the modem only: signal, cells, antennas, SMS, USSD, bands, turning modems on and off, and the speed test."
             ),
             fontSize = 13.sp,
             lineHeight = 18.sp,
@@ -93,8 +93,8 @@ fun AdminLockScreen(onOpenLogin: () -> Unit) {
 
 /**
  * Полоса над разделом администратора, когда вход root не может запускать команды:
- * на роутере не установлен пакет modem-telemetry с группой прав modemmon-admin
- * (приложение само ничего на роутер не ставит).
+ * на роутере не установлен пакет modem-telemetry с группой modemmon-admin (полный доступ
+ * администратора; приложение само ничего на роутер не ставит).
  */
 @Composable
 fun MissingRightsBanner() {
@@ -116,8 +116,8 @@ fun MissingRightsBanner() {
         Spacer(Modifier.width(10.dp))
         Text(
             L10n.s(
-                "Права администратора не установлены на роутере — раздел без данных. Установите пакет modem-telemetry для OpenWrt: он даёт входу root группу modemmon-admin и mmterm для терминала.",
-                "Administrator rights are not installed on the router — the section has no data. Install the modem-telemetry package for OpenWrt: it grants the root login the modemmon-admin group and mmterm for the terminal."
+                "Права администратора не установлены на роутере — раздел без данных. Установите пакет modem-telemetry для OpenWrt: он даёт входу root группу modemmon-admin — это полный доступ администратора, эквивалент root — и mmterm для терминала.",
+                "Administrator rights are not installed on the router — the section has no data. Install the modem-telemetry package for OpenWrt: it grants the root login the modemmon-admin group — full administrator access, the equivalent of root — and mmterm for the terminal."
             ),
             fontSize = 12.sp,
             lineHeight = 16.sp,

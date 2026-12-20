@@ -4,12 +4,17 @@
 
 - `/usr/bin/modem-telemetry.sh` — the collector (schema v2), run by the CGI;
 - `/www/cgi-bin/modem-telemetry` — the fallback data source, **closed by default**:
-  it answers only with the token from `modem-telemetry.main.token` (header
-  `Authorization: Bearer <token>` or `?token=`). The app stores the token in its
-  profile after you press the button in the administrator card, or create it yourself:
+  it answers only with the token from `modem-telemetry.main.token` sent in the
+  header `Authorization: Bearer <token>`. The token is never accepted in the URL
+  (`?token=`): query strings end up in access logs and debug dumps. The app stores
+  the token in its profile after you press the button in the administrator card, or
+  create it yourself:
   `uci set modem-telemetry.main.token="$(tr -dc a-f0-9 </dev/urandom | head -c 32)"; uci commit modem-telemetry`;
-- `/usr/share/rpcd/acl.d/modemmon-admin.json` — rpcd group for the app's
-  administrator mode (root login only): terminal, files, network, services;
+- `/usr/share/rpcd/acl.d/modemmon-admin.json` — rpcd group for the app's opt-in
+  administrator mode (root login only). It is **full administrator access, the
+  equivalent of root**: `file exec` on `/bin/sh`, `mmterm`, `/etc/init.d/*`,
+  `sysupgrade` and writes to `/etc/config/*`. It restricts nothing — isolation comes
+  from the engine's own `medvemodem-app` login, which never gets this group;
 - `/usr/libexec/modemmon/mmterm` — the terminal backend.
 
 The app itself (Android 2.8 / iOS 2.x) reads the modem through the MedveModem

@@ -862,7 +862,7 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    // ---------- Каналы: что держит маршрут по умолчанию ----------
+    // ---------- Каналы: кто ведёт трафик, кто в резерве, кто отключён ----------
 
     /** Один канал интернета: модем движка (deviceId) или кабельный интерфейс (iface). */
     data class Channel(
@@ -870,6 +870,10 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         val dev: String,
         val title: String,
         val carrying: Boolean,
+        /** Отключён («Отключить» здесь или в LuCI): автозапуск выключен, движок его не трогает. */
+        val paused: Boolean = false,
+        /** С модемом можно действовать: воткнут и не приостановлен владельцем. */
+        val actionable: Boolean = true,
         val deviceId: String? = null,
         val iface: String? = null
     )
@@ -892,6 +896,8 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
                     dev = dev,
                     title = devModem?.title?.takeIf { it.isNotBlank() } ?: ru.franh.modemmon.ui.devLabel(dev),
                     carrying = p.optString("role") == "carrying",
+                    paused = devModem?.paused ?: false,
+                    actionable = devModem?.actionable ?: true,
                     deviceId = id
                 )
             }
@@ -905,6 +911,7 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
                     dev = dev,
                     title = ru.franh.modemmon.ui.devLabel(dev),
                     carrying = w.optString("role") == "carrying",
+                    paused = w.optString("role") == "down",
                     iface = w.optString("interface").ifBlank { null }
                 )
             }
@@ -913,9 +920,42 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Сделать канал основным: сначала поднимаем целевой (трафику сразу есть куда уходить),
-     * затем отключаем каналы с более высоким приоритетом — только их интерфейсы.
-     * Модемы — через движок (connect), кабельные — network.interface down (администратор).
+     * Отключить или подключить один канал — как «Отключить / Подключить» в LuCI.
+     * Модемы — connect {id, up} движка: опускается или поднимается только интерфейс этого
+     * модема; отключённый движок больше не трогает, так что это не смена приоритета с резервом.
+     * Кабельные — network.interface up/down (режим администратора). Метрики не меняются.
+     */
+    fun setChannel(target: Channel, up: Boolean, onDone: (String?) -> Unit) {
+        viewModelScope.launch {
+            val err = withContext(Dispatchers.IO) { setChannelIo(target, up) }
+            onDone(err)
+        }
+    }
+
+    private fun setChannelIo(target: Channel, up: Boolean): String? {
+        val token = ubusToken ?: return needLoginShort()
+        val base = _state.value.settings.baseUrl
+        target.deviceId?.let { return MedveModem.connect(base, token, it, up) }
+        if (!_state.value.access.admin) {
+            return L10n.s(
+                "Кабельный канал можно отключить или подключить только в режиме администратора",
+                "A wired channel can be turned off or on in administrator mode only"
+            )
+        }
+        val iface = target.iface ?: return L10n.s("У канала нет интерфейса", "The channel has no interface")
+        return Actions.ifaceUpDown(base, token, iface, up)
+    }
+
+    /** Каналы, которые «Вести через этот» отключит: включённые и выше по приоритету, чем выбранный. */
+    fun channelsToOff(target: Channel, all: List<Channel>): List<Channel> =
+        all.filter { it.dev != target.dev && it.metric < target.metric && !it.paused }
+
+    /**
+     * Переключение в один тап — «Вести через этот»: подключает выбранный канал (если выключен),
+     * затем отключает каналы с более высоким приоритетом — только их интерфейсы. Модемы — через
+     * движок (connect), кабельные — network.interface up/down (режим администратора).
+     * Это не смена приоритета с резервом: отключённые каналы не включатся сами, поэтому
+     * действие идёт только после подтверждения. Метрики и сеть не трогаются.
      */
     fun switchChannel(target: Channel, all: List<Channel>, onDone: (String?) -> Unit) {
         viewModelScope.launch {
@@ -927,25 +967,31 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
     private fun switchChannelIo(target: Channel, all: List<Channel>): String? {
         val token = ubusToken ?: return needLoginShort()
         val base = _state.value.settings.baseUrl
+        val toOff = channelsToOff(target, all)
+        // кабельный канал и трогается, и поднимается только администратором — проверяем до того, что-либо менять
+        val wired = toOff.firstOrNull { it.deviceId == null }
+            ?: target.takeIf { it.deviceId == null && it.paused }
+        if (wired != null && !_state.value.access.admin) {
+            return L10n.s(
+                "Канал «${wired.title}» кабельный: отключить или подключить его можно только в режиме администратора",
+                "Channel “${wired.title}” is wired: it can be turned off or on in administrator mode only"
+            )
+        }
         if (!target.carrying) {
-            target.deviceId?.let { id ->
+            val id = target.deviceId
+            if (id != null) {
                 MedveModem.connect(base, token, id, true)?.let { return it }
+            } else if (target.paused) {
+                val iface = target.iface ?: return L10n.s("У канала нет интерфейса", "The channel has no interface")
+                Actions.ifaceUpDown(base, token, iface, true)?.let { return it }
             }
         }
-        for (ch in all) {
-            if (ch.dev == target.dev || ch.metric >= target.metric) continue
+        for (ch in toOff) {
             if (ch.deviceId != null) {
                 MedveModem.connect(base, token, ch.deviceId, false)?.let { return it }
             } else {
-                if (!_state.value.access.admin) {
-                    return L10n.s(
-                        "Канал «${ch.title}» выше по приоритету: отключить его можно только в режиме администратора",
-                        "Channel “${ch.title}” has a higher priority: it can be taken down in administrator mode only"
-                    )
-                }
                 val iface = ch.iface ?: continue
-                val r = Ubus.call(base, token, "network.interface.$iface", "down", org.json.JSONObject(), 30_000)
-                if (!r.ok) return r.error
+                Actions.ifaceUpDown(base, token, iface, false)?.let { return it }
             }
         }
         return null

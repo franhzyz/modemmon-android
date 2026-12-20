@@ -35,8 +35,8 @@ object Actions {
     }
 
     // Смена метрики интерфейса с последующим network reload убрана: reload перезапускает всю
-    // сеть и Wi-Fi (на части плат Wi-Fi после него виснет). Модемы переключаются через движок —
-    // MedveModem.connect {id, up} трогает только интерфейс этого модема.
+    // сеть и Wi-Fi (на части плат Wi-Fi после него виснет). Модем отключается и подключается
+    // через движок — MedveModem.connect {id, up} трогает только интерфейс этого модема.
 
     /** Запуск apk с аргументами: add / del / update. */
     fun apk(baseUrl: String, token: String, args: List<String>): Pair<String?, String?> {

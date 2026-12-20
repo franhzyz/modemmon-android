@@ -28,6 +28,8 @@ object MedveModem {
         /** Движок умеет AT / SMS на этом модеме (capabilities записи device). */
         val atOk: Boolean = true,
         val smsOk: Boolean = true,
+        /** Интерфейс модема отключён («Отключить» здесь или в LuCI): автозапуск выключен, движок его не трогает. */
+        val paused: Boolean = false,
         val label: String = ""
     ) {
         val title: String get() = label.ifBlank { product.ifBlank { vidpid.ifBlank { id } } }
@@ -85,6 +87,7 @@ object MedveModem {
             val session = o.optJSONObject("session")
             val tty = o.optJSONObject("ports")?.optJSONArray("tty")
             val caps = o.optJSONObject("capabilities")
+            val netifd = session?.optJSONObject("netifd")
             Device(
                 id = id,
                 product = o.optString("product"),
@@ -100,6 +103,8 @@ object MedveModem {
                     ?: o.optJSONObject("uplink")?.optString("device")?.ifBlank { null },
                 atOk = caps?.optJSONObject("at")?.optBoolean("ok", true) ?: true,
                 smsOk = caps?.optJSONObject("sms")?.optBoolean("ok", true) ?: true,
+                // после ifdown netifd держит автостарт выключенным — признак отключённого модема
+                paused = netifd != null && netifd.has("autostart") && !netifd.optBoolean("autostart"),
                 label = o.optString("name").ifBlank {
                     o.optJSONObject("modemmanager")?.optString("model").orEmpty()
                 }
@@ -109,8 +114,11 @@ object MedveModem {
     }
 
     /**
-     * Подключить или отключить модем — только его интерфейс, без перезапуска сети
-     * (вместо правки метрик и network reload). null — успех.
+     * Отключить или подключить модем — то же, что «Отключить / Подключить» в LuCI: движок
+     * опускает (ifdown) или поднимает (ifup) только интерфейс этого модема. Это не смена
+     * приоритета: после отключения автозапуск интерфейса остаётся выключенным, движок не
+     * поднимает его сам, и резервом такой модем не станет. Метрики и сеть не трогаются.
+     * null — успех.
      */
     fun connect(baseUrl: String, token: String, deviceId: String, up: Boolean): String? {
         val args = JSONObject()

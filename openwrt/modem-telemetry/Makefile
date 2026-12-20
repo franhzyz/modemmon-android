@@ -19,12 +19,14 @@ endef
 
 define Package/modem-telemetry/description
   Telemetry collector for the ModemMon app. The app itself reads the modem
-  through the MedveModem engine under the medvemodem-app login and installs
-  nothing on the router; this package adds what only the router owner can:
-  the token-protected /cgi-bin/modem-telemetry fallback, the rpcd group
-  modemmon-admin for the app's administrator mode (root login only) and the
-  mmterm terminal backend. Works with RNDIS modems (Fibocom FM350-GL and
-  similar) invisible to ModemManager.
+  through the MedveModem engine under the medvemodem-app login (no shell, no
+  files) and installs nothing on the router; this package adds what only the
+  router owner can: the token-protected /cgi-bin/modem-telemetry fallback, the
+  mmterm terminal backend and the rpcd group modemmon-admin for the app's
+  opt-in administrator mode (root login only). That group is full administrator
+  access, the equivalent of root (file exec /bin/sh, writes to /etc/config/*):
+  it restricts nothing, it is what the administrator mode runs on. Works with
+  RNDIS modems (Fibocom FM350-GL and similar) invisible to ModemManager.
 endef
 
 define Package/modem-telemetry/conffiles

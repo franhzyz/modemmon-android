@@ -62,7 +62,7 @@ import java.util.UUID
  *
  * Основной вход — `medvemodem-app`: его создаёт одна кнопка в LuCI («Приложение на телефоне»),
  * он даёт только модем (сигнал, соты, антенны, SMS, USSD, полосы, AT по галочке) без shell и файлов.
- * Режим администратора (root) выключен по умолчанию и включается с явным предупреждением.
+ * Режим администратора (root — полный доступ администратора) выключен по умолчанию и включается с явным предупреждением.
  * Пароли хранятся только шифром Android Keystore и в состоянии интерфейса не лежат.
  */
 @Composable
@@ -437,8 +437,8 @@ private fun UbusLoginCard(state: UiState, vm: ModemViewModel) {
         if (adminOpen) {
             Text(
                 L10n.s(
-                    "Полные права роутера: терминал, файлы, сеть, Wi-Fi, службы, Forkop. Нужны только для разделов администратора; для модема хватает входа выше. Пароль root не сохраняется, пока вы сами не поставите галочку.",
-                    "Full rights on the router: terminal, files, network, Wi-Fi, services, Forkop. Needed for the administrator sections only; the login above is enough for the modem. The root password is not saved unless you tick it yourself."
+                    "Полный доступ к роутеру с правами root (эквивалент администратора): терминал, файлы, сеть, Wi-Fi, службы, Forkop. Нужен только для разделов администратора; изолированный доступ — у входа для приложения выше, для модема его хватает. Пароль root не сохраняется, пока вы сами не поставите галочку.",
+                    "Full access to the router with root rights (the administrator equivalent): terminal, files, network, Wi-Fi, services, Forkop. Needed for the administrator sections only; isolated access is the app login above, and it is enough for the modem. The root password is not saved unless you tick it yourself."
                 ),
                 fontSize = 12.sp, lineHeight = 17.sp, color = Bad
             )

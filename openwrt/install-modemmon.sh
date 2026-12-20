@@ -169,10 +169,10 @@ if [ -d /www/cgi-bin ] && [ -x /usr/bin/modem-telemetry.sh ] && [ ! -f /www/cgi-
 #!/bin/sh
 
 # Token from modem-telemetry.main.token: "Authorization: Bearer <token>" header
-# (uhttpd passes it as HTTP_AUTHORIZATION) or ?token=.
+# (uhttpd passes it as HTTP_AUTHORIZATION). Never from the query string (?token=):
+# URLs end up in access logs and debug dumps.
 uci_token=$(uci -q get modem-telemetry.main.token 2>/dev/null)
 req_token=""
-case "$QUERY_STRING" in *token=*) req_token=${QUERY_STRING#*token=}; req_token=${req_token%%&*} ;; esac
 case "${HTTP_AUTHORIZATION:-}" in
     "") [ -n "$HTTP_X_AUTH_TOKEN" ] && req_token="$HTTP_X_AUTH_TOKEN" ;;
     *\ *) req_token=${HTTP_AUTHORIZATION#* } ;;

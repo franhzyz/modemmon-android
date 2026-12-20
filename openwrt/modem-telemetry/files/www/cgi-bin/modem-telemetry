@@ -31,8 +31,9 @@ fi
 # --- read token: required -------------------------------------------------
 # Every request must carry modem-telemetry.main.token in the Authorization
 # header ("Bearer <token>"; uhttpd passes it to the script as HTTP_AUTHORIZATION
-# and does not export arbitrary headers such as X-Auth-Token) or as ?token= in
-# the query string. No token configured means the endpoint is closed: the modem
+# and does not export arbitrary headers such as X-Auth-Token). The token is never
+# read from the query string: URLs end up in access logs and debug dumps. No
+# token configured means the endpoint is closed: the modem
 # data is not served to the whole LAN anonymously. Create one:
 #   uci set modem-telemetry.main.token="$(tr -dc a-f0-9 </dev/urandom | head -c 32)"
 #   uci commit modem-telemetry
@@ -48,12 +49,6 @@ if [ -z "$AUTH_TOKEN" ]; then
 	exit 0
 fi
 req_token=""
-case "$QUERY_STRING" in
-	*token=*)
-		req_token=${QUERY_STRING#*token=}
-		req_token=${req_token%%&*}
-		;;
-esac
 auth="${HTTP_AUTHORIZATION:-}"
 case "$auth" in
 	"") [ -n "${HTTP_X_AUTH_TOKEN:-}" ] && req_token="$HTTP_X_AUTH_TOKEN" ;;
