@@ -54,8 +54,9 @@ jobs:
           chmod 600 "$RUNNER_TEMP/sign-key.pem"
           apk_host="$(ls sdk/staging_dir/host/bin/apk)"
           # adbsign подписывает файл на месте (своих ключей, кроме --reset-signatures, у него нет);
-          # ключ подписи — общий --sign-key
-          for f in out/*.apk; do "$apk_host" adbsign --sign-key "$RUNNER_TEMP/sign-key.pem" "$f"; done
+          # ключ подписи — общий --sign-key. Сборщик выдаёт пакет без подписи, и без
+          # --allow-untrusted adbsign отказывается его читать (это разрешение на вход, а не на установку)
+          for f in out/*.apk; do "$apk_host" adbsign --allow-untrusted --sign-key "$RUNNER_TEMP/sign-key.pem" "$f"; done
           openssl pkey -in "$RUNNER_TEMP/sign-key.pem" -pubout -out out/modemmon-apk-pub.pem
           rm -f "$RUNNER_TEMP/sign-key.pem"
           # проверка тем же открытым ключом, каким пакет проверяет роутер: подпись должна сойтись
