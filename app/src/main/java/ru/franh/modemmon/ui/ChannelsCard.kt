@@ -175,15 +175,11 @@ fun ChannelsCard(state: UiState, vm: ModemViewModel) {
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            when {
-                                ch.carrying -> L10n.s("ведёт трафик", "active")
-                                ch.paused -> L10n.s("отключён", "off")
-                                else -> L10n.s("резерв", "backup")
-                            },
+                            channelState(ch),
                             fontSize = 11.sp,
                             color = when {
-                                ch.carrying -> Good
-                                ch.paused -> Warn
+                                ch.role == "carrying" -> Good
+                                ch.paused || ch.carrying || ch.role == "backup_not_ready" -> Warn
                                 else -> Muted
                             },
                             modifier = Modifier
@@ -220,7 +216,14 @@ fun ChannelsCard(state: UiState, vm: ModemViewModel) {
                 }
             }
             if (channels.isEmpty()) {
-                Text(L10n.s("Каналы не найдены — MedveModem не запущен?", "No channels found — is MedveModem running?"), fontSize = 12.sp, color = Muted)
+                // Пустой ответ движка — это не «не запущен» (тогда вызов кончается ошибкой и она показана выше)
+                Text(
+                    L10n.s(
+                        "Каналы не найдены: MedveModem не видит ни модемов, ни кабельных каналов",
+                        "No channels found: MedveModem sees neither modems nor wired channels"
+                    ),
+                    fontSize = 12.sp, color = Muted
+                )
             }
         }
 
@@ -302,13 +305,29 @@ private fun ChannelButton(
     }
 }
 
+/**
+ * Подпись состояния канала. Роли — словарь самого движка (common.js его LuCI): carrying, limited,
+ * limited_tunnel, no_internet — через канал идёт трафик; backup_* — резерв; checking, down.
+ */
+internal fun channelState(ch: Channel): String = when {
+    ch.absent -> L10n.s("модем отсутствует", "modem absent")
+    ch.paused -> L10n.s("отключён", "off")
+    ch.role == "carrying" -> L10n.s("ведёт трафик", "active")
+    ch.role == "no_internet" -> L10n.s("ведёт, нет интернета", "active, no internet")
+    ch.role == "limited" || ch.role == "limited_tunnel" -> L10n.s("ведёт, только белый список", "active, whitelist only")
+    ch.role == "checking" -> L10n.s("проверяется", "being checked")
+    ch.role == "down" -> L10n.s("нет соединения", "no session")
+    ch.role == "backup_not_ready" -> L10n.s("резерв, не готов", "backup, not ready")
+    else -> L10n.s("резерв", "backup")
+}
+
 /** Текст подтверждения «Отключить»: что подхватит трафик и что канал сам не вернётся. */
 private fun offWarning(ch: Channel, all: List<Channel>): String {
     val head = if (ch.carrying)
         L10n.s("Этот канал сейчас ведёт трафик. ", "This channel is carrying the traffic now. ")
     else
         L10n.s("Этот канал в резерве: при потере основного он не подхватит трафик. ", "This channel is the backup: it will not take over if the main one is lost. ")
-    val next = all.filter { it.dev != ch.dev && !it.paused }.minByOrNull { it.metric }
+    val next = all.filter { it.dev != ch.dev && !it.paused && !it.absent }.minByOrNull { it.metric }
     val tail = when {
         !ch.carrying -> ""
         next != null -> L10n.s("Трафик уйдёт на «${next.title}». ", "The traffic goes to “${next.title}”. ")

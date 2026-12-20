@@ -378,6 +378,9 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
     private var currentUser: String? = null
     private var currentPass: String? = null
 
+    /** Номер попытки входа: применяется результат только последней, поздний ответ прежней ничего не меняет. */
+    private var loginSeq = 0
+
     /** В этой сессии уже был успешный вызов: отказ значит «сессия умерла», а не «нет прав». */
     private var sessionGood = false
 
@@ -684,11 +687,15 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         admin: Boolean = false
     ) {
         val base = baseUrl.trim().trimEnd('/')
+        val seq = ++loginSeq
         viewModelScope.launch {
             if (!silent) {
                 _state.value = _state.value.copy(ubus = UbusState(busy = true, message = L10n.s("Подключаюсь…", "Connecting…")))
             }
             val reply = withContext(Dispatchers.IO) { Ubus.login(base, user, password) }
+            // Пока шёл запрос, начался другой вход (например, автоматический вход по сохранённому профилю
+            // закончился отказом уже после входа по QR): поздний ответ прежней попытки новую сессию не трогает.
+            if (seq != loginSeq) return@launch
             val token = reply.data?.optString("token").orEmpty()
             if (!reply.ok || token.isBlank()) {
                 ubusToken = null
@@ -875,8 +882,22 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
         /** С модемом можно действовать: воткнут и не приостановлен владельцем. */
         val actionable: Boolean = true,
         val deviceId: String? = null,
-        val iface: String? = null
+        val iface: String? = null,
+        /** Модема нет в порту (вынут, отвалился по USB): движок помнит канал, сетевого устройства нет. */
+        val absent: Boolean = false,
+        /** Роль канала от движка (carrying, backup_ready, no_internet, checking, down…) — для подписи на плашке. */
+        val role: String = ""
     )
+
+    /**
+     * Роли канала, через который идёт трафик, — как в самом движке (LuCI): обычный, «только белый список»
+     * и подключённый, но без интернета. Остальные роли — резерв и его проверки.
+     */
+    private val carryingRoles = setOf("carrying", "limited", "limited_tunnel", "no_internet")
+
+    /** Строковое поле, если оно есть: пустое и JSON null («null» строкой у optString) — это «нет значения». */
+    private fun org.json.JSONObject.text(key: String): String? =
+        optString(key).takeIf { it.isNotBlank() && it != "null" }
 
     /** Каналы из движка (medvemodem uplink): модемы и кабельные, с ролью и метрикой. */
     fun loadChannels(onDone: (List<Channel>, String?) -> Unit) {
@@ -887,32 +908,42 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
             val paths = d.optJSONArray("paths") ?: JSONArray()
             for (i in 0 until paths.length()) {
                 val p = paths.optJSONObject(i) ?: continue
-                val dev = p.optString("device")
-                if (dev.isBlank()) continue
-                val id = p.optString("device_id").ifBlank { null }
+                val id = p.text("device_id")
+                // Сетевого устройства нет — модем вынут или отвалился по USB: канал остаётся в списке
+                // (движок его знает), только без действий — иначе пользователь не увидит, что с модемом случилось
+                val netdev = p.text("device")
+                if (netdev == null && id == null) continue
                 val devModem = _state.value.modem.devices.firstOrNull { it.id == id }
+                val absent = netdev == null
+                val role = p.text("role").orEmpty()
                 out += Channel(
                     metric = p.optInt("metric", 0),
-                    dev = dev,
-                    title = devModem?.title?.takeIf { it.isNotBlank() } ?: ru.franh.modemmon.ui.devLabel(dev),
-                    carrying = p.optString("role") == "carrying",
+                    dev = netdev ?: id.orEmpty(),
+                    title = devModem?.title?.takeIf { it.isNotBlank() }
+                        ?: netdev?.let { ru.franh.modemmon.ui.devLabel(it) }
+                        ?: p.text("name") ?: id.orEmpty(),
+                    carrying = role in carryingRoles,
                     paused = devModem?.paused ?: false,
-                    actionable = devModem?.actionable ?: true,
-                    deviceId = id
+                    actionable = !absent && (devModem?.actionable ?: true),
+                    deviceId = id,
+                    absent = absent,
+                    role = role
                 )
             }
             val wired = d.optJSONArray("wired") ?: JSONArray()
             for (i in 0 until wired.length()) {
                 val w = wired.optJSONObject(i) ?: continue
-                val dev = w.optString("device").ifBlank { w.optString("interface") }
-                if (dev.isBlank()) continue
+                val dev = w.text("device") ?: w.text("interface")
+                if (dev == null) continue
+                val role = w.text("role").orEmpty()
                 out += Channel(
                     metric = w.optInt("metric", 0),
                     dev = dev,
                     title = ru.franh.modemmon.ui.devLabel(dev),
-                    carrying = w.optString("role") == "carrying",
-                    paused = w.optString("role") == "down",
-                    iface = w.optString("interface").ifBlank { null }
+                    carrying = role in carryingRoles,
+                    paused = role == "down",
+                    iface = w.text("interface"),
+                    role = role
                 )
             }
             onDone(out.sortedBy { it.metric }, null)
@@ -948,7 +979,7 @@ class ModemViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Каналы, которые «Вести через этот» отключит: включённые и выше по приоритету, чем выбранный. */
     fun channelsToOff(target: Channel, all: List<Channel>): List<Channel> =
-        all.filter { it.dev != target.dev && it.metric < target.metric && !it.paused }
+        all.filter { it.dev != target.dev && it.metric < target.metric && !it.paused && !it.absent }
 
     /**
      * Переключение в один тап — «Вести через этот»: подключает выбранный канал (если выключен),

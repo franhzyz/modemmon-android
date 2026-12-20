@@ -163,6 +163,16 @@ class MainActivity : ComponentActivity() {
         ) {
             setTurnScreenOn(true)
             setShowWhenLocked(true)
+            // MIUI отклоняет показ поверх блокировки (PermissionDenied в журнале) — экран включаем сами;
+            // разрешение WAKE_LOCK есть только в манифесте debug-сборки (src/debug)
+            with(getSystemService(Context.POWER_SERVICE) as android.os.PowerManager) {
+                newWakeLock(
+                    android.os.PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                        android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        android.os.PowerManager.ON_AFTER_RELEASE,
+                    "modemmon:debugShot"
+                ).acquire(120_000L)
+            }
         }
         // Самопроверка есть только в отладочной сборке (src/debug); release работает как обычно.
         if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
@@ -285,6 +295,10 @@ private fun App() {
         val u = DebugLaunch.user ?: return@LaunchedEffect
         val p = DebugLaunch.password ?: return@LaunchedEffect
         DebugLaunch.password = null
+        // Адрес из параметров — и в настройки: данные приложение читает по адресу из настроек
+        DebugLaunch.baseUrl?.let {
+            vm.updateSettings(vm.state.value.settings.copy(baseUrl = it.trim().trimEnd('/')))
+        }
         vm.login(DebugLaunch.baseUrl ?: "http://192.168.2.1", u, p, remember = false, silent = true)
     }
     LaunchedEffect(Unit) {
